@@ -185,7 +185,7 @@ def _parse_outlier_range(max_outlier_mag_or_range):
         return -magnitude, magnitude
 
 
-def set_min_max_outlier(mean1, std1, mean2, std2, weight1, std_num_lim=3, use_resolved_dist=False):
+def set_min_max_outlier(mean1, std1, mean2, std2, weight1, std_num_lim=None, use_resolved_dist=False):
     """
     Calculates the allowed range (outlier limits) of a double normal distribution, along with the
     mean and standard deviation of the whole distribution.
@@ -299,7 +299,7 @@ def _generate_samples_with_target_mean(n_samples, target_mean, mean1, std1, mean
 
 
 def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mean1=0, std1=1, mean2=0, std2=1,
-                           weight1=0.5, max_outlier_mag_or_range=None, std_num_lim=3, tolerance=1e-1,
+                           weight1=0.5, max_outlier_mag_or_range=None, std_num_lim=None, tolerance=1e-1,
                            n_draws_budget=10000, buffer_frac=0.05, seed=None):
     """
     Generates `N_subcol` samples of w from a double normal distribution, subject to two constraints:
