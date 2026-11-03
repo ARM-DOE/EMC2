@@ -109,6 +109,9 @@ class Model():
        The name of the time dimension in the model.
     height_dim: str
        The name of the height dimension in the model.
+    interface_dim: str or None
+       The name of the height-interface dimension (for models that output some fields on layer
+       interfaces. None if the model has no such dimension.
     lat_dim: str
         Name of the latitude dimension in the model (relevant for regional output)
     lon_dim: str
@@ -165,6 +168,7 @@ class Model():
         self.ds = None
         self.time_dim = "time"
         self.height_dim = "height"
+        self.interface_dim = None
         self.lat_dim = "lat"
         self.lon_dim = "lon"
         self.mcphys_scheme = None
@@ -282,6 +286,28 @@ class Model():
             except TypeError:
                 continue
             self.ds[variable].attrs = attrs
+
+    def _flip_vertical_dims(self, dims):
+        """
+        Reverses the order of the dataset along the given vertical dimension(s), i.e., the dimension coordinate
+        (if it exists) and all data variables that have the dimension. Dimensions that are None or are not in
+        the dataset are skipped.
+
+        Parameters
+        ----------
+        dims: list of str or None
+            Names of the dimensions to flip (e.g., the height dimension and the height-interface dimension, so
+            fields defined on layer interfaces keep the same vertical order as fields on layer centers).
+        """
+        for dim in dims:
+            if dim is None or dim not in self.ds.dims:
+                continue
+            if dim in self.ds.coords:
+                self.ds = self.ds.assign_coords({dim: np.flip(self.ds[dim].values)})
+            for key in self.ds.keys():
+                if dim in self.ds[key].dims:
+                    rel_dim = self.ds[key].dims.index(dim)
+                    self.ds[key].values = np.flip(self.ds[key].values, axis=rel_dim)
 
     def _calc_air_density(self):
         """
@@ -865,6 +891,7 @@ class E3SMv1(Model):
         self.z_field = "Z3"
         self.T_field = "T"
         self.height_dim = "lev"
+        self.interface_dim = "ilev"
         self.time_dim = time_dim
         self.conv_frac_names = {'cl': 'zeros_cf', 'ci': 'zeros_cf', 'pl': 'zeros_cf', 'pi': 'zeros_cf'}
         self.strat_frac_names = {'cl': 'FREQL', 'ci': 'FREQI', 'pl': 'FREQR', 'pi': 'FREQS'}
@@ -941,12 +968,9 @@ class E3SMv1(Model):
                 else:
                     raise RuntimeError("input time range is not in the required datetime64 data type")
 
-            # Flip height coordinates in data arrays (to descending pressure levels / ascending height)
-            self.ds = self.ds.assign_coords({self.height_dim: np.flip(self.ds[self.height_dim].values)})
-            for key in self.ds.keys():
-                if self.height_dim in self.ds[key].dims:
-                    rel_dim = np.argwhere([self.height_dim == x for x in self.ds[key].dims]).item()
-                    self.ds[key].values = np.flip(self.ds[key].values, axis=rel_dim)
+            # Flip height coordinates in data arrays (to descending pressure levels / ascending height); fields
+            # on layer interfaces (e.g., CLUBB moments) are flipped as well to stay consistent with layer centers
+            self._flip_vertical_dims([self.height_dim, self.interface_dim])
 
             # stack dimensions in the case of a regional output or squeeze lat/lon dims if exist and len==1
             super().check_and_stack_time_lat_lon(file_path=file_path, order_dim=False)
