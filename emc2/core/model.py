@@ -853,6 +853,36 @@ class E3SMv1(Model):
         mcphys_scheme: str
             Name of the microphysics scheme used by the model. Current options are:
 
+        Attributes
+        ----------
+        In addition to the attributes of :func:`emc2.core.Model`, this model family (E3SMv1, E3SMv3, and CESM2,
+        which inherit from E3SMv1) hosts the following attributes.
+
+        interface_dim: str
+            Set to "ilev", the height-interface dimension on which dynamics fields (e.g., CLUBB moments) are output.
+        p3_kws: dict
+            Only defined if `mcphys_scheme` is "P3". Names of the P3-specific fields and settings. Keys:
+
+            - 'q_rim_name': rime mass mixing ratio field in the model output [kg kg-1].
+            - 'rim_vol_name': rime volume field in the model output [m3 kg-1].
+            - 'in_cld_Ni_name': in-cloud ice number concentration field (derived on load) [m-3].
+            - 'N0_ice_name': normalized ice PSD intercept parameter field (derived from the
+              P3 LUT, see :func:`emc2.core.model.E3SMv3`).
+            - 'use_hybrid_scat': (set in :func:`emc2.core.model.E3SMv3`) `use_hybrid_scat` input, which
+              determines the approach for the ice scattering properties.
+        clubb_kws: dict
+            Names of the CLUBB fields (SGS vertical velocity focus) in the model output
+            (see `emc2.simulator.clubb_utils`). Keys:
+
+            - 'w_var_name': <w'^2> field name (on height interfaces) [m2 s-2].
+            - 'w_third_name': <w'^3> field name (on height interfaces) [m3 s-3].
+            - 'w_mean_name': mean (large-scale) w field name (on height levels) [m s-1].
+            - 'interface_dim': height-interface dimension of the fields above.
+            - 'w_ql_cov_name': the covariance between w and the cloud liquid water mixing
+              ratio, <w'ql'> (turbulent water mass flux; on height interfaces), in the units of the model output.
+            - 'w_ql_cov_conversion': factor that converts the 'w_ql_cov_name' field to <w'ql'>
+              [m s-1 kg kg-1].
+
         """
         super().__init__()
         self.Rho_hyd = {'cl': 1000. * ureg.kg / (ureg.m**3), 'ci': 500. * ureg.kg / (ureg.m**3),
@@ -926,6 +956,17 @@ class E3SMv1(Model):
         self.rad_scheme_family = "CESM"  # E3SMv1 uses the same bulk LUTs as CESM (CAM 5.0)
 
         self.process_conv = False
+
+        # CLUBB SGS w fields (also applicable to CESM output). WPRCP_CLUBB is <w'rc'> multiplied by the latent heat of
+        # vaporization (it is output in W m-2 by E3SM's clubb_intr.F90), hence the conversion factor of 1 / L_v.
+        self.clubb_kws = {
+            "w_var_name": "WP2_CLUBB",  # <w'^2> [m2 s-2] (interfaces)
+            "w_third_name": "WP3_CLUBB",  # <w'^3> [m3 s-3] (interfaces)
+            "w_mean_name": "WLARGE",  # large-scale w [m s-1] (levels)
+            "interface_dim": self.interface_dim,
+            "w_ql_cov_name": "WPRCP_CLUBB",  # L_v * <w'rc'> [W m-2] (interfaces)
+            "w_ql_cov_conversion": 1. / 2.501e6,  # 1 / L_v (J kg-1) --> <w'rc'> [m s-1 kg kg-1]
+            }
 
         # Set essential P3 attributes (if relevant)
         if (self.mcphys_scheme == "P3"):
