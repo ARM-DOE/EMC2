@@ -878,9 +878,9 @@ class E3SMv1(Model):
             - 'w_third_name': <w'^3> field name (on height interfaces) [m3 s-3].
             - 'w_mean_name': mean (large-scale) w field name (on height levels) [m s-1].
             - 'interface_dim': height-interface dimension of the fields above.
-            - 'w_ql_cov_name': the covariance between w and the cloud liquid water mixing
-              ratio, <w'ql'> (turbulent water mass flux; on height interfaces), in the units of the model output.
-            - 'w_ql_cov_conversion': factor that converts the 'w_ql_cov_name' field to <w'ql'>
+            - 'w_ql_flux_name': the turbulent flux of cloud liquid water, <w'ql'> (the covariance between w and
+              the cloud liquid water mixing ratio; on height interfaces), in the units of the model output.
+            - 'w_ql_flux_conversion': factor that converts the 'w_ql_flux_name' field to <w'ql'>
               [m s-1 kg kg-1].
 
         """
@@ -964,8 +964,8 @@ class E3SMv1(Model):
             "w_third_name": "WP3_CLUBB",  # <w'^3> [m3 s-3] (interfaces)
             "w_mean_name": "WLARGE",  # large-scale w [m s-1] (levels)
             "interface_dim": self.interface_dim,
-            "w_ql_cov_name": "WPRCP_CLUBB",  # L_v * <w'rc'> [W m-2] (interfaces)
-            "w_ql_cov_conversion": 1. / 2.501e6,  # 1 / L_v (J kg-1) --> <w'rc'> [m s-1 kg kg-1]
+            "w_ql_flux_name": "WPRCP_CLUBB",  # L_v * <w'rc'> [W m-2] (interfaces)
+            "w_ql_flux_conversion": 1. / 2.501e6,  # 1 / L_v (J kg-1) --> <w'rc'> [m s-1 kg kg-1]
             }
 
         # Set essential P3 attributes (if relevant)

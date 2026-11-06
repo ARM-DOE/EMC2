@@ -5,7 +5,7 @@ import pytest
 import xarray as xr
 
 from emc2.simulator.clubb_utils import (calc_double_gaussian_params, calc_double_gaussian_params_from_moments,
-                                        generate_constrained_w, generate_double_normal_samples,
+                                        calc_ql_w_flux, generate_constrained_w, generate_double_normal_samples,
                                         interface_field_to_levels, set_min_max_outlier)
 
 # (mean1, std1, mean2, std2, weight1)
@@ -110,6 +110,30 @@ def test_interface_field_to_levels_checks_vertical_direction():
         average(lev, ilev[::-1])
     np.testing.assert_allclose(average(None, ilev), 1.0)  # direction cannot be determined without coords: skipped
     np.testing.assert_allclose(average(lev, None), 1.0)
+
+
+def test_ql_w_flux_converts_and_averages():
+    n_lev = 4
+    lev, ilev = np.arange(n_lev, dtype=float), np.arange(n_lev + 1, dtype=float)
+    flux = 2.5e6 * (1e-6 * ilev ** 2)  # [W m-2] on interfaces
+    ds = xr.Dataset({"WLARGE": (("time", "lev"), np.zeros((2, n_lev))),
+                     "WPRCP": (("time", "ilev"), np.tile(flux, (2, 1)))}, coords={"lev": lev, "ilev": ilev})
+    model = types.SimpleNamespace(ds=ds, height_dim="lev")
+    kws = {"w_mean_name": "WLARGE", "interface_dim": "ilev", "w_ql_flux_name": "WPRCP",
+           "w_ql_flux_conversion": 1. / 2.5e6}
+    model = calc_ql_w_flux(model, clubb_kws=kws)
+    flux_lev = model.ds["w_ql_flux"]
+    assert flux_lev.dims == ("time", "lev") and flux_lev.attrs["units"] == "m s-1 kg kg-1"
+    np.testing.assert_allclose(flux_lev.isel(time=0).values, 0.5 * 1e-6 * (ilev[:-1] ** 2 + ilev[1:] ** 2))
+    # the model attribute is used by default; entries that are required must exist
+    model.clubb_kws = kws
+    assert "w_ql_flux" in calc_ql_w_flux(model).ds
+    with pytest.raises(ValueError, match="missing"):
+        calc_ql_w_flux(model, clubb_kws={**kws, "w_ql_flux_name": None})
+    with pytest.raises(ValueError, match="missing"):
+        calc_ql_w_flux(model, clubb_kws={k: v for k, v in kws.items() if k != "w_ql_flux_conversion"})
+    with pytest.raises(ValueError):
+        calc_ql_w_flux(types.SimpleNamespace(ds=ds, height_dim="lev"))  # no kws input or attribute
 
 
 def test_params_model_wrapper_averages_interfaces():

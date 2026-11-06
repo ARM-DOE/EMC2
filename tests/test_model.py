@@ -53,9 +53,9 @@ def test_e3sm_loader_clubb_kws_and_vertical_order(monkeypatch):
         model = model_class("dummy_file.nc")
         kws = model.clubb_kws
         assert kws["interface_dim"] == model.interface_dim == "ilev"
-        for key in ["w_var_name", "w_third_name", "w_mean_name", "w_ql_cov_name"]:
+        for key in ["w_var_name", "w_third_name", "w_mean_name", "w_ql_flux_name"]:
             assert kws[key] in model.ds
-        assert kws["w_ql_cov_conversion"] == pytest.approx(1. / 2.501e6)
+        assert kws["w_ql_flux_conversion"] == pytest.approx(1. / 2.501e6)
 
         # layer centers and interfaces are both bottom-up and still paired: every layer center lies between
         # the two interfaces that bound it

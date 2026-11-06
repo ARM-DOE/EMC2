@@ -168,6 +168,51 @@ def calc_double_gaussian_params(model, clubb_kws=None, sigma_w_var_tilde=0.4, a_
     return model
 
 
+def calc_ql_w_flux(model, clubb_kws=None):
+    """
+    Calculates the turbulent flux of cloud liquid water, <w'ql'> (the covariance between w and the cloud liquid
+    water mixing ratio, kinematic form), on height (center) levels. The model field, which is defined on height
+    interfaces, is converted to <w'ql'> and averaged onto height levels. In E3SM and CESM, the field is the
+    kinematic flux multiplied by the latent heat of vaporization (in W m-2), hence the conversion factor.
+
+    Parameters
+    ----------
+    model: :py:func: `emc2.core.Model`
+        The model with the liquid water flux field.
+    clubb_kws: dict or None
+        CLUBB-specific names. Keys used here:
+
+        - 'w_mean_name': mean w field name (on height levels), which sets the output dimensions.
+        - 'interface_dim': name of the height-interface dimension.
+        - 'w_ql_flux_name': name of the liquid water flux field (on height interfaces).
+        - 'w_ql_flux_conversion': factor that converts the field to <w'ql'> [m s-1 kg kg-1].
+
+        If None, using the `clubb_kws` attribute of the model (if defined).
+
+    Returns
+    -------
+    model: :py:func: `emc2.core.Model`
+        The Model object with the field 'w_ql_flux' [m s-1 kg kg-1] added to `model.ds`.
+    """
+    if clubb_kws is None:
+        clubb_kws = getattr(model, "clubb_kws", None)
+    if clubb_kws is None:
+        raise ValueError("CLUBB field names must be provided via the 'clubb_kws' input or the model attribute")
+    missing = [key for key in ("w_ql_flux_name", "w_ql_flux_conversion") if clubb_kws.get(key) is None]
+    if missing:
+        raise ValueError(f"The liquid water flux cannot be calculated; missing 'clubb_kws' entries: {missing}")
+
+    w_mean = model.ds[clubb_kws["w_mean_name"]]
+    flux = (interface_field_to_levels(model, clubb_kws["w_ql_flux_name"], clubb_kws["interface_dim"], w_mean) *
+            clubb_kws["w_ql_flux_conversion"])
+    model.ds["w_ql_flux"] = xr.DataArray(
+        flux, dims=w_mean.dims, coords=w_mean.coords,
+        attrs={"long_name": "Turbulent flux of cloud liquid water (covariance of w and ql)",
+               "units": "m s-1 kg kg-1",
+               "source_field": clubb_kws["w_ql_flux_name"]})
+    return model
+
+
 def generate_double_normal_samples(n_samples, mean1=0, std1=1, mean2=0, std2=1, weight1=0.5, seed=None):
     """
     Generates samples from a double (mixture) normal distribution. Each sample is drawn from the
