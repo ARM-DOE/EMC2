@@ -86,6 +86,32 @@ def test_interface_field_to_levels_averages_and_orders_dims():
                                   ds_wrong["like"])
 
 
+def test_interface_field_to_levels_checks_vertical_direction():
+    n_lev = 4
+    lev = np.arange(n_lev, dtype=float)
+    ilev = np.arange(n_lev + 1, dtype=float)
+    data = {"like": (("time", "lev"), np.zeros((2, n_lev))), "field": (("time", "ilev"), np.ones((2, n_lev + 1)))}
+
+    def average(lev_coord, ilev_coord):
+        coords = {}
+        if lev_coord is not None:
+            coords["lev"] = lev_coord
+        if ilev_coord is not None:
+            coords["ilev"] = ilev_coord
+        ds = xr.Dataset(data, coords=coords)
+        model = types.SimpleNamespace(ds=ds, height_dim="lev")
+        return interface_field_to_levels(model, "field", "ilev", ds["like"])
+
+    np.testing.assert_allclose(average(lev, ilev), 1.0)  # same direction (increasing)
+    np.testing.assert_allclose(average(lev[::-1], ilev[::-1]), 1.0)  # same direction (decreasing)
+    with pytest.raises(ValueError, match="opposite"):  # the pre-flip E3SM loader state
+        average(lev[::-1], ilev)
+    with pytest.raises(ValueError, match="opposite"):
+        average(lev, ilev[::-1])
+    np.testing.assert_allclose(average(None, ilev), 1.0)  # direction cannot be determined without coords: skipped
+    np.testing.assert_allclose(average(lev, None), 1.0)
+
+
 def test_params_model_wrapper_averages_interfaces():
     n_lev = 4
     mean_lev = np.linspace(-0.1, 0.2, n_lev)

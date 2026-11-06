@@ -63,16 +63,28 @@ def calc_double_gaussian_params_from_moments(w_mean, w_var, w_third, sigma_w_var
         "w_skewness": SK_w}
 
 
+def _coord_direction(ds, dim):
+    """
+    Returns the direction of the coordinate of dimension `dim`: 1 (increasing), -1 (decreasing), or None if it
+    cannot be determined (no numeric coordinate, fewer than 2 elements, or equal end points).
+    """
+    if dim not in ds.coords:
+        return None
+    values = ds[dim].values
+    if values.size < 2 or not np.issubdtype(values.dtype, np.number) or values[-1] == values[0]:
+        return None
+    return 1 if values[-1] > values[0] else -1
+
+
 def interface_field_to_levels(model, field_name, interface_dim, like):
     """
-    Averages a field defined on height interfaces onto height (center) levels, i.e., each level gets the mean of
-    the interface values just below and above it. The interface dimension must have one more element than the
-    height dimension, and be ordered like it (see `emc2.core.Model._flip_vertical_dims`).
+    Averages a field defined on height interfaces onto height (center) levels. Each level gets the mean of
+    the interface values just below and above it.
 
     Parameters
     ----------
     model: :py:func: `emc2.core.Model`
-        The model, the dataset of which holds the fields.
+        The model object, the dataset of which holds the fields.
     field_name: str
         Name of the field on the height interfaces.
     interface_dim: str
@@ -90,6 +102,12 @@ def interface_field_to_levels(model, field_name, interface_dim, like):
     if da.sizes[interface_dim] != like.sizes[model.height_dim] + 1:
         raise ValueError(f"'{field_name}' must have one more level along '{interface_dim}' than "
                          f"'{like.name}' along '{model.height_dim}'")
+    interface_direction = _coord_direction(model.ds, interface_dim)
+    height_direction = _coord_direction(model.ds, model.height_dim)
+    if interface_direction is not None and height_direction is not None and interface_direction != height_direction:
+        raise ValueError(f"The coordinates of '{interface_dim}' and '{model.height_dim}' are ordered in opposite "
+                         f"vertical directions, so averaging '{field_name}' onto '{model.height_dim}' would pair "
+                         f"the wrong levels. Flip one of them first (see `Model._flip_vertical_dims`).")
     da = da.transpose(*[interface_dim if d == model.height_dim else d for d in like.dims])
     axis = da.get_axis_num(interface_dim)
     return 0.5 * (np.take(da.values, range(0, da.shape[axis] - 1), axis=axis) +
