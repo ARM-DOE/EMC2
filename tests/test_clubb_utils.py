@@ -6,7 +6,7 @@ import xarray as xr
 
 from emc2.simulator.clubb_utils import (calc_double_gaussian_params, calc_double_gaussian_params_from_moments,
                                         generate_constrained_w, generate_double_normal_samples,
-                                        set_min_max_outlier)
+                                        interface_field_to_levels, set_min_max_outlier)
 
 # (mean1, std1, mean2, std2, weight1)
 SCENARIOS = {
@@ -66,6 +66,24 @@ def test_params_propagate_nans_and_validate_input():
     assert np.all(np.isnan(p["w_gauss_mean1"]))
     with pytest.raises(ValueError):
         calc_double_gaussian_params_from_moments([0.0], [1.0], [0.0], sigma_w_var_tilde=1.0)
+
+
+def test_interface_field_to_levels_averages_and_orders_dims():
+    n_lev = 4
+    ilev = np.arange(n_lev + 1, dtype=float)
+    ds = xr.Dataset({
+        "like": (("time", "lev"), np.zeros((2, n_lev))),
+        "field": (("ilev", "time"), np.tile(ilev[:, None] ** 2, (1, 2)))})  # interface dim first on purpose
+    model = types.SimpleNamespace(ds=ds, height_dim="lev")
+    out = interface_field_to_levels(model, "field", "ilev", ds["like"])
+    assert out.shape == (2, n_lev)  # dims ordered like `like`
+    np.testing.assert_allclose(out[0], 0.5 * (ilev[:-1] ** 2 + ilev[1:] ** 2))
+    # a field with as many levels as the height dimension (i.e., not on interfaces) is rejected
+    ds_wrong = xr.Dataset({"like": (("time", "lev"), np.zeros((2, n_lev))),
+                           "wrong_size": (("time", "ilev"), np.zeros((2, n_lev)))})
+    with pytest.raises(ValueError):
+        interface_field_to_levels(types.SimpleNamespace(ds=ds_wrong, height_dim="lev"), "wrong_size", "ilev",
+                                  ds_wrong["like"])
 
 
 def test_params_model_wrapper_averages_interfaces():
