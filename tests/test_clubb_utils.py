@@ -33,8 +33,7 @@ def _closure_flags(scenario, N_subcol, N_ql_subcol, n_columns=N_COLUMNS, **kwarg
     flags = []
     for i in range(n_columns):
         ql = rng.gamma(3, 1 / 5000, N_ql_subcol)
-        _, info = generate_constrained_w(ql, N_subcol, dist_mean, np.sum(ql) * dist_mean, *params, seed=i,
-                                         **kwargs)
+        _, info = generate_constrained_w(ql, N_subcol, dist_mean, 0.0, *params, seed=i, **kwargs)
         flags.append(info["flag"])
     return np.array(flags)
 
@@ -198,10 +197,10 @@ def test_constrained_w_ql_untouched_and_ordered():
     _, dist_mean, _ = set_min_max_outlier(*params)
     ql = np.random.default_rng(3).gamma(3, 1 / 5000, 30)
     ql_copy = ql.copy()
-    w, info = generate_constrained_w(ql, 100, dist_mean, np.sum(ql) * dist_mean, *params, seed=5)
+    w, info = generate_constrained_w(ql, 100, dist_mean, 0.0, *params, seed=5)
     np.testing.assert_array_equal(ql, ql_copy)
     assert w.shape == (100,)
-    assert info["actual_weighted_sum"] == pytest.approx(np.sum(ql * w[:30]))
+    assert info["actual_ql_w_flux"] == pytest.approx(_flux_of(w, ql, 100), abs=1e-15)
     assert info["actual_mean_w"] == pytest.approx(np.mean(w))
 
 
@@ -209,7 +208,7 @@ def test_constrained_w_reproducible_with_seed_and_generator():
     params = SCENARIOS["sc2"]
     _, dist_mean, _ = set_min_max_outlier(*params)
     ql = np.full(20, 1e-3)
-    args = (ql, 100, dist_mean, np.sum(ql) * dist_mean, *params)
+    args = (ql, 100, dist_mean, 0.0, *params)
     w1, _ = generate_constrained_w(*args, seed=7)
     w2, _ = generate_constrained_w(*args, seed=7)
     w3, _ = generate_constrained_w(*args, seed=8)
@@ -225,7 +224,7 @@ def test_constrained_w_outlier_limits_respected():
     params = SCENARIOS["sc2"]
     limits, dist_mean, _ = set_min_max_outlier(*params)
     ql = np.full(10, 1e-3)
-    w, info = generate_constrained_w(ql, 200, dist_mean, np.sum(ql) * dist_mean, *params, seed=2)
+    w, info = generate_constrained_w(ql, 200, dist_mean, 0.0, *params, seed=2)
     n_ql_outliers = np.sum((w[:10] < limits[0]) | (w[:10] > limits[1]))
     # The buffer and residual closure never push ql-free samples beyond the limits (only the free draws can lie
     # outside them, so the count is bounded by the expected tail mass)
@@ -235,13 +234,14 @@ def test_constrained_w_outlier_limits_respected():
 
 def test_constrained_w_flags_infeasible_ql_target():
     params = SCENARIOS["sc2"]
-    limits, _, _ = set_min_max_outlier(*params)
+    _, dist_mean, _ = set_min_max_outlier(*params)
     ql = np.full(10, 1e-3)
-    w, info = generate_constrained_w(ql, 100, 0.4, np.sum(ql) * (limits[1] + 1.0), *params, seed=0)
+    # a flux that would require w beyond the outlier limits in the ql subcolumns
+    w, info = generate_constrained_w(ql, 100, dist_mean, 1.0, *params, seed=0)
     assert info["flag"] & 4
     assert info["flag"] & 2
     assert info["attempts"] == 1
-    assert info["weighted_sum_rel_error"] < 0  # signed: the achieved sum is below the (unreachable) target
+    assert info["ql_w_flux_rel_error"] < 0  # signed: the achieved flux is below the (unreachable) target
 
 
 def test_constrained_w_flags_unmet_mean():
@@ -254,13 +254,126 @@ def test_constrained_w_flags_unmet_mean():
     assert info["mean_rel_error"] < 0
 
 
+def _flux_of(w, ql, N_subcol):
+    """The liquid water flux, mean(w * ql) - mean(w) * mean(ql) (Larson et al., 2002), over all the subcolumns (ql is 0
+    in the subcolumns without ql)."""
+    ql_all = np.zeros(N_subcol)
+    ql_all[:len(ql)] = ql
+    return np.mean(w * ql_all) - np.mean(w) * np.mean(ql_all)
+
+
+def _flux_targets(params, N_subcol, ql, seed):
+    """A grid-box mean and a liquid water flux that are consistent with a reference draw of w (so they are
+    achievable)."""
+    w_ref = generate_double_normal_samples(N_subcol, *params, seed=seed)
+    return np.mean(w_ref), _flux_of(w_ref, ql, N_subcol)
+
+
+@pytest.mark.parametrize("scenario", ["sc1", "sc2"])
+def test_constrained_w_flux_target_closure_and_consistency(scenario):
+    params = SCENARIOS[scenario]
+    N_subcol, N_ql_subcol = 100, 40
+    flags = []
+    for i in range(60):
+        ql = np.random.default_rng(i).gamma(3, 1 / 5000, N_ql_subcol)
+        target_mean, target_flux = _flux_targets(params, N_subcol, ql, seed=1000 + i)
+        w, info = generate_constrained_w(ql, N_subcol, target_mean, target_flux, *params, seed=i)
+        # the reported values are consistent with the returned samples, whether or not the constraints closed
+        assert info["actual_ql_w_flux"] == pytest.approx(_flux_of(w, ql, N_subcol), rel=1e-6, abs=1e-15)
+        assert info["ql_w_flux_rel_error"] == pytest.approx(
+            (info["actual_ql_w_flux"] - target_flux) / abs(target_flux), rel=1e-6)
+        if info["flag"] == 0:
+            assert abs(info["ql_w_flux_rel_error"]) < 0.1 and abs(info["mean_rel_error"]) < 0.1
+        flags.append(info["flag"])
+        np.testing.assert_array_equal(ql, np.random.default_rng(i).gamma(3, 1 / 5000, N_ql_subcol))  # untouched
+    flags = np.array(flags)
+    assert np.mean(flags == 0) >= 0.8
+    assert np.all((flags & 4) == 0)  # achievable targets are feasible
+
+
+def test_constrained_w_flux_target_uniform_ql():
+    # With a uniform ql in the N_ql subcolumns, flux = (N_ql * ql / N_subcol) * (mean of w in the ql subcolumns -
+    # grid-box mean of w)
+    params = SCENARIOS["sc2"]
+    _, dist_mean, _ = set_min_max_outlier(*params)
+    N_subcol, N_ql_subcol, ql_value, mean_gap = 100, 30, 1e-4, 0.06
+    ql = np.full(N_ql_subcol, ql_value)
+    target_flux = N_ql_subcol * ql_value / N_subcol * mean_gap
+    w, info = generate_constrained_w(ql, N_subcol, dist_mean, target_flux, *params, seed=0)
+    assert info["flag"] == 0
+    assert np.mean(w[:N_ql_subcol]) - dist_mean == pytest.approx(mean_gap, rel=0.1)
+
+
+def test_constrained_w_flux_is_the_w_ql_covariance():
+    # The flux is the covariance of w and ql over the subcolumns (Larson et al., 2002), i.e., sum(w' * ql') / N_subcol,
+    # which does not depend on any offset added to w
+    params = SCENARIOS["sc2"]
+    N_subcol, N_ql_subcol = 200, 80
+    ql = np.random.default_rng(6).gamma(3, 1 / 5000, N_ql_subcol)
+    target_mean, target_flux = _flux_targets(params, N_subcol, ql, seed=11)
+    w, info = generate_constrained_w(ql, N_subcol, target_mean, target_flux, *params, seed=2)
+    assert info["flag"] & 1 == 0  # the ql-free subcolumns close the mean constraint (the identity needs it)
+    assert np.mean(w) == pytest.approx(target_mean, rel=1e-9)
+    ql_all = np.concatenate([ql, np.zeros(N_subcol - N_ql_subcol)])
+    covariance = np.mean((w - np.mean(w)) * (ql_all - np.mean(ql_all)))
+    assert covariance == pytest.approx(info["actual_ql_w_flux"], rel=1e-6)
+    assert np.mean((w + 0.7 - np.mean(w + 0.7)) * (ql_all - np.mean(ql_all))) == pytest.approx(covariance, rel=1e-9)
+
+
+def test_constrained_w_flux_uses_the_achieved_mean_and_overcast_flux_is_zero():
+    # With a uniform ql in all the subcolumns, ql' = 0 so the flux is 0, however the mean of w deviates from its target.
+    # The flux must be calculated with the achieved mean of w (not the target), otherwise the mean error would leak
+    # into the flux.
+    params = SCENARIOS["sc2"]
+    N_subcol = 100
+    ql = np.full(N_subcol, 1e-4)
+    target_mean = 0.1  # far from the distribution mean (0.44), so the mean constraint is not met
+    w, info = generate_constrained_w(ql, N_subcol, target_mean, 2e-6, *params, seed=3)
+    assert info["flag"] & 1  # the mean constraint is not met (there are no ql-free subcolumns to absorb it)
+    assert abs(np.mean(w) - target_mean) > 0.1
+    assert info["actual_ql_w_flux"] == pytest.approx(0.0, abs=1e-18)
+    assert info["flag"] & 2  # the (nonzero) flux target is unreachable
+    assert info["ql_w_flux_rel_error"] == pytest.approx(-1.0)
+
+
+def test_constrained_w_without_ql_has_no_ql_constraint():
+    params = SCENARIOS["sc2"]
+    _, dist_mean, _ = set_min_max_outlier(*params)
+    # without ql values there is no flux constraint: the target is ignored and the mean constraint still closes
+    w, info = generate_constrained_w(np.zeros(0), 100, dist_mean, 1.0, *params, seed=0)
+    assert info["flag"] == 0 and np.mean(w) == pytest.approx(dist_mean, rel=0.1)
+    assert np.isnan(info["ql_w_flux_rel_error"]) and np.isnan(info["ql_w_flux_norm_error"])
+    assert info["actual_ql_w_flux"] == 0
+
+
+def test_constrained_w_flux_error_diagnostics():
+    params = SCENARIOS["sc2"]
+    _, dist_mean, dist_std = set_min_max_outlier(*params)
+    N_subcol = 100
+    ql = np.random.default_rng(4).gamma(3, 1 / 5000, 40)
+    w, info = generate_constrained_w(ql, N_subcol, dist_mean, 5e-6, *params, seed=1)
+    ql_std = np.sqrt(np.sum(ql ** 2) / N_subcol - (np.sum(ql) / N_subcol) ** 2)
+    assert info["ql_w_flux_norm_error"] == pytest.approx((info["actual_ql_w_flux"] - 5e-6) / (ql_std * dist_std))
+    # for a zero target, the relative error is normalized by the largest possible flux magnitude (not absolute)
+    w, info0 = generate_constrained_w(ql, N_subcol, dist_mean, 0.0, *params, seed=1)
+    assert info0["ql_w_flux_rel_error"] == pytest.approx(info0["ql_w_flux_norm_error"])
+
+
+def test_constrained_w_zero_mean_target_error_is_normalized():
+    params = SCENARIOS["sc2"]
+    _, dist_mean, dist_std = set_min_max_outlier(*params)
+    shifted = (params[0] - dist_mean, params[1], params[2] - dist_mean, params[3], params[4])  # zero-mean w'
+    ql = np.full(10, 1e-3)
+    w, info = generate_constrained_w(ql, 100, 0.0, 0.0, *shifted, seed=1)
+    assert info["mean_rel_error"] == pytest.approx(np.mean(w) / dist_std)
+
+
 def test_constrained_w_explicit_limits_override():
     params = SCENARIOS["sc2"]
     ql = np.full(10, 1e-3)
-    w_default, _ = generate_constrained_w(ql, 100, 0.4, 0.4 * np.sum(ql), *params, seed=4)
-    w_range, _ = generate_constrained_w(ql, 100, 0.4, 0.4 * np.sum(ql), *params, seed=4,
+    w_default, _ = generate_constrained_w(ql, 100, 0.4, 0.0, *params, seed=4)
+    w_range, _ = generate_constrained_w(ql, 100, 0.4, 0.0, *params, seed=4,
                                         max_outlier_mag_or_range=set_min_max_outlier(*params)[0])
-    w_mag, _ = generate_constrained_w(ql, 100, 0.4, 0.4 * np.sum(ql), *params, seed=4,
-                                      max_outlier_mag_or_range=5.0)
+    w_mag, _ = generate_constrained_w(ql, 100, 0.4, 0.0, *params, seed=4, max_outlier_mag_or_range=5.0)
     np.testing.assert_array_equal(w_default, w_range)
     assert w_mag.shape == w_default.shape

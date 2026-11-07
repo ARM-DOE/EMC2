@@ -170,11 +170,9 @@ def calc_double_gaussian_params(model, clubb_kws=None, sigma_w_var_tilde=0.4, a_
 
 def calc_ql_w_flux(model, clubb_kws=None):
     """
-    Calculates the turbulent flux of cloud liquid water, <w'ql'> (the covariance between w and the cloud liquid
+    Calculates the turbulent flux of in-cloud liquid water, <w'ql'> (the covariance between w and the cloud liquid
     water mixing ratio, kinematic form), on height (center) levels. The model field, which is defined on height
-    interfaces, is converted to <w'ql'> and averaged onto height levels. In E3SM and CESM, the field is the
-    kinematic flux multiplied by the latent heat of vaporization (in W m-2), hence the conversion factor.
-
+    interfaces, is converted to <w'ql'> and averaged onto height levels.
     Parameters
     ----------
     model: :py:func: `emc2.core.Model`
@@ -207,7 +205,7 @@ def calc_ql_w_flux(model, clubb_kws=None):
             clubb_kws["w_ql_flux_conversion"])
     model.ds["w_ql_flux"] = xr.DataArray(
         flux, dims=w_mean.dims, coords=w_mean.coords,
-        attrs={"long_name": "Turbulent flux of cloud liquid water (covariance of w and ql)",
+        attrs={"long_name": "Turbulent flux of in-cloud liquid water (covariance of w and ql)",
                "units": "m s-1 kg kg-1",
                "source_field": clubb_kws["w_ql_flux_name"]})
     return model
@@ -386,19 +384,23 @@ def _generate_samples_with_target_mean(n_samples, target_mean, mean1, std1, mean
     return _close_sum_residual(w_samples, n_samples * target_mean, outlier_min, outlier_max, rng)
 
 
-def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mean1=0, std1=1, mean2=0, std2=1,
+def generate_constrained_w(ql, N_subcol, target_mean_w, target_ql_w_flux, mean1=0, std1=1, mean2=0, std2=1,
                            weight1=0.5, max_outlier_mag_or_range=None, std_num_lim=None, tolerance=1e-1,
                            n_draws_budget=10000, buffer_frac=0.05, seed=None):
     """
-    Generates `N_subcol` samples of w from a double normal distribution, subject to two constraints:
+    Generates `N_subcol` samples of the vertical velocity w (the absolute vertical motion in each subcolumn) from a
+    double normal distribution, subject to two constraints:
 
-    1. The ql-weighted sum, i.e., sum(ql * w[:N_ql_subcol]), equals `target_weighted_sum`.
-    2. The mean of w equals `target_mean_w`.
+    1. The mean of the samples equals `target_mean_w`, the grid-box mean of w (e.g., WLARGE).
+    2. The liquid water flux, <w'ql'>, equals `target_ql_w_flux`. Following Larson et al. (2002), it is
+       mean(w * ql) - mean(w) * mean(ql), i.e., sum(w' * ql') / N_subcol, where the primes denote deviations from
+       the means over all subcolumns (the grid-box means), and ql is 0 in the subcolumns that do not have ql. A zero
+       flux means that w and ql are uncorrelated.
 
     The ql values are treated as ground truth and are never modified. The ql constraint is resolved first:
     the `N_ql_subcol` samples that correspond to ql are drawn from the distribution, and the draw is repeated (up
-    to a maximum number of attempts, which depends on `N_ql_subcol` and `n_draws_budget`) until the weighted sum
-    is within `tolerance` and the mean required from the remaining samples is feasible (i.e., within the outlier
+    to a maximum number of attempts, which depends on `N_ql_subcol` and `n_draws_budget`) until the liquid water
+    flux is within `tolerance` and the mean required from the remaining samples is feasible (i.e., within the outlier
     limits). The mean constraint is then resolved with the remaining `N_subcol - N_ql_subcol` samples (ql-free
     subcolumns), all of which but a buffer follow the distribution. The size of the buffer depends on `N_subcol`
     only, and any residual that the
@@ -412,9 +414,10 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mea
     N_subcol: int
         Total number of w samples to generate (i.e., number of subcolumns).
     target_mean_w: float
-        Target mean of all `N_subcol` w samples.
-    target_weighted_sum: float
-        Target sum of ql * w over the `N_ql_subcol` samples that correspond to ql.
+        Target mean of all `N_subcol` samples, i.e., the grid-box mean of w (e.g., WLARGE) [m s-1].
+    target_ql_w_flux: float
+        Target liquid water flux, mean(w * ql) - mean(w) * mean(ql) [m s-1 kg kg-1] (see above). If there are no ql
+        values, there is no ql constraint and the input is ignored.
     mean1: float
         Mean of the first normal distribution.
     std1: float
@@ -432,7 +435,10 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mea
     std_num_lim: float
         Number of standard deviations used to calculate the outlier limits when `max_outlier_mag_or_range` is None.
     tolerance: float
-        Relative error tolerance of both constraints.
+        Relative error tolerance of both constraints. For the liquid water flux, the error is relative to the
+        magnitude of `target_ql_w_flux`, or, if the target is 0, normalized by std(ql) * std(w) (the largest
+        possible flux magnitude). Similarly, if `target_mean_w` is 0, the error of the mean is normalized by
+        std(w).
     n_draws_budget: int
         Maximum number of w samples that can be drawn for the ql constraint. The maximum number of attempts is
         `n_draws_budget / N_ql_subcol` (at least one), so that the computational cost per column is bounded.
@@ -450,11 +456,15 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mea
         Information on the constraint satisfaction:
 
         - 'flag': int bitmask (0 - both constraints are within tolerance). 1 - the mean constraint is not within
-          tolerance, 2 - the ql constraint is not within tolerance, 4 - the target weighted sum is infeasible
+          tolerance, 2 - the liquid water flux constraint is not within tolerance, 4 - the flux target is infeasible
           given the outlier limits (in which case only a single attempt is made).
-        - 'mean_rel_error': signed relative error of the mean, regardless of the tolerance.
-        - 'weighted_sum_rel_error': signed relative error of the ql-weighted sum, regardless of the tolerance.
-        - 'actual_mean_w' and 'actual_weighted_sum': the achieved values.
+        - 'mean_rel_error': signed relative error of the mean, regardless of the tolerance (see `tolerance`).
+        - 'ql_w_flux_rel_error': signed relative error of the liquid water flux (see `tolerance`), regardless of
+          the tolerance. NaN if there are no ql values.
+        - 'ql_w_flux_norm_error': the liquid water flux error normalized by std(ql) * std(w), which is robust to
+          small flux targets. NaN under the same condition as above. It does not affect the flag.
+        - 'actual_mean_w' and 'actual_ql_w_flux': the achieved values (the flux is calculated with the achieved mean
+          of w, not with `target_mean_w`; the two are the same when the mean constraint closes).
         - 'attempts': number of attempts used for the ql constraint.
         - 'outliers_count': number of samples outside the outlier limits.
     """
@@ -462,9 +472,35 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mea
     ql = np.asarray(ql, dtype=float)
     N_ql_subcol = len(ql)
     n_remaining = N_subcol - N_ql_subcol
+    min_max_outlier, _, dist_std = set_min_max_outlier(mean1, std1, mean2, std2, weight1, std_num_lim)
     if max_outlier_mag_or_range is None:
-        max_outlier_mag_or_range = set_min_max_outlier(mean1, std1, mean2, std2, weight1, std_num_lim)[0]
+        max_outlier_mag_or_range = min_max_outlier
     outlier_min, outlier_max = _parse_outlier_range(max_outlier_mag_or_range)
+
+    # The liquid water flux is mean(w * ql) - mean(w) * mean(ql) (ql is 0 in subcolumns without ql), as in Larson et al.
+    # (2002). While drawing the ql subcolumns, the mean of all samples is not known yet, so `target_mean_w` is used;
+    # the achieved flux is evaluated with the achieved mean (they are the same if the mean constraint closes).
+    ql_mean = np.sum(ql) / N_subcol
+    ql_std = np.sqrt(max(np.sum(ql ** 2) / N_subcol - ql_mean ** 2, 0.0))
+    flux_scale = ql_std * dist_std  # the largest possible flux magnitude (perfect w-ql correlation)
+    # The ql-weighted sum (of the ql subcolumns) that is equivalent to the flux target for a mean of `target_mean_w`
+    target_weighted_sum = N_subcol * (target_ql_w_flux + ql_mean * target_mean_w)
+
+    def _ql_w_flux(weighted_sum, mean_w):
+        """The liquid water flux, given the sum of ql * w and the mean of w over all subcolumns."""
+        return weighted_sum / N_subcol - ql_mean * mean_w
+
+    def _ql_constraint_error(weighted_sum, mean_w):
+        """Relative error of the liquid water flux, given the sum of ql * w and the mean of w."""
+        diff = _ql_w_flux(weighted_sum, mean_w) - target_ql_w_flux
+        scale = abs(target_ql_w_flux) if target_ql_w_flux != 0 else flux_scale
+        return diff / scale if scale > 0 else diff
+
+    def _mean_rel_error(mean_w):
+        """Relative error of the mean; for a zero target, normalized by std(w)."""
+        if target_mean_w == 0 and dist_std > 0:
+            return mean_w / dist_std
+        return _calc_rel_error(mean_w, target_mean_w)
 
     # Step 1: resolve the ql constraint (samples that correspond to ql)
     attempts = 0
@@ -477,7 +513,10 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mea
         best_score = (True, np.inf, np.inf)
         for attempts in range(1, max_attempts + 1):
             w_candidate = generate_double_normal_samples(N_ql_subcol, mean1, std1, mean2, std2, weight1, seed=rng)
-            ql_rel_error = _calc_rel_error(np.sum(ql * w_candidate), target_weighted_sum)
+            # If there are no ql-free samples, the draw is the whole sample, so its own mean sets the flux. Otherwise,
+            # the ql-free samples will make the mean of all samples `target_mean_w`.
+            candidate_mean = np.mean(w_candidate) if n_remaining == 0 else target_mean_w
+            ql_rel_error = _ql_constraint_error(np.sum(ql * w_candidate), candidate_mean)
             # The draw also has to leave a feasible mean for the ql-free samples (or satisfy the mean if none are left)
             if n_remaining > 0:
                 # The mean that the ql-free samples need to have for the mean of all samples to be `target_mean_w`
@@ -491,7 +530,7 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mea
                     mean_violation = 0.0
                 mean_ok = mean_violation == 0.0
             else:
-                mean_violation = abs(_calc_rel_error(np.mean(w_candidate), target_mean_w))
+                mean_violation = abs(_mean_rel_error(np.mean(w_candidate)))
                 mean_ok = mean_violation < tolerance
             if abs(ql_rel_error) < tolerance and mean_ok:
                 w_ql = w_candidate
@@ -513,16 +552,22 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_weighted_sum, mea
 
     actual_mean_w = np.mean(w_samples)
     actual_weighted_sum = np.sum(ql * w_samples[:N_ql_subcol])
-    mean_rel_error = _calc_rel_error(actual_mean_w, target_mean_w)
-    weighted_sum_rel_error = _calc_rel_error(actual_weighted_sum, target_weighted_sum)
-    flag = (1 if abs(mean_rel_error) >= tolerance else 0) | (2 if abs(weighted_sum_rel_error) >= tolerance else 0) | \
-           (4 if infeasible else 0)
+    actual_ql_w_flux = _ql_w_flux(actual_weighted_sum, actual_mean_w)
+    mean_rel_error = _mean_rel_error(actual_mean_w)
+    if N_ql_subcol > 0:
+        ql_rel_error = _ql_constraint_error(actual_weighted_sum, actual_mean_w)
+        ql_w_flux_norm_error = (actual_ql_w_flux - target_ql_w_flux) / flux_scale if flux_scale > 0 else np.nan
+    else:  # without ql values the flux is 0 by definition, so there is no ql constraint to evaluate
+        ql_rel_error, ql_w_flux_norm_error = np.nan, np.nan
+    ql_unmet = N_ql_subcol > 0 and abs(ql_rel_error) >= tolerance
+    flag = (1 if abs(mean_rel_error) >= tolerance else 0) | (2 if ql_unmet else 0) | (4 if infeasible else 0)
     constraint_info = {
         'flag': flag,
         'mean_rel_error': mean_rel_error,
-        'weighted_sum_rel_error': weighted_sum_rel_error,
+        'ql_w_flux_rel_error': ql_rel_error,
+        'ql_w_flux_norm_error': ql_w_flux_norm_error,
         'actual_mean_w': actual_mean_w,
-        'actual_weighted_sum': actual_weighted_sum,
+        'actual_ql_w_flux': actual_ql_w_flux,
         'attempts': attempts,
         'outliers_count': int(np.sum((w_samples < outlier_min) | (w_samples > outlier_max)))}
     return w_samples, constraint_info
