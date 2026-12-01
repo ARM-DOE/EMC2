@@ -5,7 +5,8 @@ import pytest
 import xarray as xr
 
 from emc2.simulator.clubb_utils import (calc_double_gaussian_params, calc_double_gaussian_params_from_moments,
-                                        calc_ql_w_flux, generate_constrained_w, generate_double_normal_samples,
+                                        calc_ql_w_flux, calc_scaled_ks_statistic, generate_constrained_w,
+                                        generate_double_normal_samples, generate_ranked_w,
                                         interface_field_to_levels, set_min_max_outlier)
 
 # (mean1, std1, mean2, std2, weight1)
@@ -377,3 +378,145 @@ def test_constrained_w_explicit_limits_override():
     w_mag, _ = generate_constrained_w(ql, 100, 0.4, 0.0, *params, seed=4, max_outlier_mag_or_range=5.0)
     np.testing.assert_array_equal(w_default, w_range)
     assert w_mag.shape == w_default.shape
+
+
+def test_scaled_ks_statistic_matches_scipy_and_the_kolmogorov_median():
+    from scipy.stats import kstest, norm
+    params = SCENARIOS["sc2"]
+    mean1, std1, mean2, std2, weight1 = params
+    w = generate_double_normal_samples(500, *params, seed=1)
+    cdf = lambda x: weight1 * norm.cdf(x, mean1, std1) + (1 - weight1) * norm.cdf(x, mean2, std2)
+    assert calc_scaled_ks_statistic(w, *params) == pytest.approx(np.sqrt(500) * kstest(w, cdf).statistic, rel=1e-9)
+    # The median for independent samples is about 0.83, whatever the number of samples (the Kolmogorov distribution)
+    for n_samples in (50, 400):
+        values = [calc_scaled_ks_statistic(generate_double_normal_samples(n_samples, *params, seed=i), *params)
+                  for i in range(300)]
+        assert np.median(values) == pytest.approx(0.83, abs=0.08)
+    # Samples of a different distribution are far from the target
+    assert calc_scaled_ks_statistic(w + 0.5, *params) > 3
+
+
+def _ranked_case(N_subcol, N_ql_subcol, i, params=SCENARIOS["sc2"]):
+    ql = np.random.default_rng(i).gamma(3, 1 / 5000, N_ql_subcol)
+    target_mean, target_flux = _flux_targets(params, N_subcol, ql, seed=1000 + i)
+    return ql, target_mean, target_flux
+
+
+@pytest.mark.parametrize("N_subcol, N_ql_subcol, min_closed", [(20, 8, 0.9), (100, 40, 0.95), (1000, 400, 0.95)])
+def test_ranked_w_flux_closure_and_consistency(N_subcol, N_ql_subcol, min_closed):
+    params = SCENARIOS["sc2"]
+    flags = []
+    for i in range(60):
+        ql, target_mean, target_flux = _ranked_case(N_subcol, N_ql_subcol, i)
+        w, info = generate_ranked_w(ql, N_subcol, target_mean, target_flux, *params, seed=i)
+        assert w.shape == (N_subcol,)
+        # the reported values are consistent with the returned samples, whether or not the constraints closed
+        assert info["actual_mean_w"] == pytest.approx(np.mean(w), rel=1e-9)
+        assert info["actual_ql_w_flux"] == pytest.approx(_flux_of(w, ql, N_subcol), rel=1e-6, abs=1e-15)
+        assert info["ql_w_flux_rel_error"] == pytest.approx(
+            (info["actual_ql_w_flux"] - target_flux) / abs(target_flux), rel=1e-6)
+        if info["flag"] == 0:
+            assert abs(info["ql_w_flux_rel_error"]) < 0.1 and abs(info["mean_rel_error"]) < 0.1
+        flags.append(info["flag"])
+    flags = np.array(flags)
+    assert np.mean(flags == 0) >= min_closed
+    assert np.all((flags & 4) == 0)  # achievable targets are feasible
+
+
+def test_ranked_w_only_changes_the_pairing_of_w_and_ql():
+    # The set of w values (and hence the mean and the distribution) is the same for any flux target
+    params = SCENARIOS["sc2"]
+    N_subcol, N_ql_subcol = 200, 60
+    ql, target_mean, target_flux = _ranked_case(N_subcol, N_ql_subcol, 3)
+    ql_copy = ql.copy()
+    w_ref, _ = generate_ranked_w(ql, N_subcol, target_mean, 0.0, *params, seed=5)
+    fluxes = []
+    for scale in (-1.0, 0.5, 1.0):
+        w, info = generate_ranked_w(ql, N_subcol, target_mean, scale * target_flux, *params, seed=5)
+        np.testing.assert_array_equal(np.sort(w), np.sort(w_ref))
+        fluxes.append(info["actual_ql_w_flux"])
+    assert fluxes[0] < fluxes[1] < fluxes[2]
+    np.testing.assert_array_equal(ql, ql_copy)  # ql is never modified
+    # the mean is closed by the ql-free subcolumns
+    assert np.mean(w_ref) == pytest.approx(target_mean, rel=1e-6)
+
+
+def test_ranked_w_distribution_fidelity():
+    # The w values are the double-Gaussian draws (with the mean pinned), so the KS statistic is not inflated
+    params = SCENARIOS["sc2"]
+    values = []
+    for i in range(30):
+        ql, target_mean, target_flux = _ranked_case(1000, 400, i)
+        w, _ = generate_ranked_w(ql, 1000, target_mean, target_flux, *params, seed=i)
+        values.append(calc_scaled_ks_statistic(w, *params))
+    assert np.median(values) < 1.0
+
+
+def test_ranked_w_flags_infeasible_flux_target():
+    params = SCENARIOS["sc2"]
+    N_subcol, N_ql_subcol = 100, 40
+    ql, target_mean, _ = _ranked_case(N_subcol, N_ql_subcol, 7)
+    ql_all = np.concatenate([ql, np.zeros(N_subcol - N_ql_subcol)])
+    _, _, dist_std = set_min_max_outlier(*params)
+    bound = np.std(ql_all) * dist_std  # the largest possible flux magnitude
+    for sign in (1.0, -1.0):
+        w, info = generate_ranked_w(ql, N_subcol, target_mean, sign * 5 * bound, *params, seed=0)
+        assert info["flag"] & 4 and info["flag"] & 2
+        assert info["rho"] == sign
+        assert sign * info["actual_ql_w_flux"] > 0.3 * bound  # the closest end of the range is used
+        # Cauchy-Schwarz: |flux| <= std(ql) * std(w) of the samples (the sample std of w differs from the distribution's)
+        assert abs(info["actual_ql_w_flux"]) <= np.std(ql_all) * np.std(w) * (1 + 1e-9)
+        assert info["ql_w_flux_norm_error"] == pytest.approx((info["actual_ql_w_flux"] - sign * 5 * bound) / bound)
+
+
+def test_ranked_w_identical_ql_has_zero_flux():
+    # With identical ql in all the subcolumns ql' = 0, so the flux is 0 whatever the pairing
+    params = SCENARIOS["sc2"]
+    N_subcol = 100
+    ql = np.full(N_subcol, 1e-4)
+    w, info = generate_ranked_w(ql, N_subcol, 0.4, 0.0, *params, seed=1)
+    assert info["actual_ql_w_flux"] == pytest.approx(0.0, abs=1e-18)
+    assert info["flag"] & 2 == 0 and info["flag"] & 4 == 0
+    w, info = generate_ranked_w(ql, N_subcol, 0.4, 2e-6, *params, seed=1)
+    assert info["flag"] & 2 and info["flag"] & 4  # a nonzero target is unreachable
+    assert info["ql_w_flux_rel_error"] == pytest.approx(-1.0)
+
+
+def test_ranked_w_without_ql_has_no_ql_constraint():
+    params = SCENARIOS["sc2"]
+    w, info = generate_ranked_w(np.zeros(0), 100, 0.4, 1e-6, *params, seed=0)
+    assert info["flag"] == 0
+    assert np.isnan(info["ql_w_flux_rel_error"]) and np.isnan(info["ql_w_flux_norm_error"])
+    assert np.mean(w) == pytest.approx(0.4, rel=1e-6)
+
+
+def test_ranked_w_swap_refinement_helps_small_N_subcol_and_keeps_the_w_values():
+    params = SCENARIOS["sc2"]
+    N_subcol, N_ql_subcol = 20, 8
+    closed = {0: 0, 500: 0}
+    for i in range(60):
+        ql, target_mean, target_flux = _ranked_case(N_subcol, N_ql_subcol, i)
+        w_plain, info_plain = generate_ranked_w(ql, N_subcol, target_mean, target_flux, *params, seed=i,
+                                                swap_max_N_subcol=0)
+        w_swap, info_swap = generate_ranked_w(ql, N_subcol, target_mean, target_flux, *params, seed=i)
+        closed[0] += info_plain["flag"] == 0
+        closed[500] += info_swap["flag"] == 0
+        np.testing.assert_array_equal(np.sort(w_plain), np.sort(w_swap))  # swaps only exchange w values
+        assert info_plain["n_swaps"] == 0
+        assert abs(info_swap["ql_w_flux_rel_error"]) <= abs(info_plain["ql_w_flux_rel_error"]) + 1e-12
+        assert info_swap["actual_ql_w_flux"] == pytest.approx(_flux_of(w_swap, ql, N_subcol), rel=1e-6, abs=1e-15)
+    assert closed[500] > closed[0] + 10  # about 0.68 vs 0.98 of the cases
+    # The refinement is skipped above `swap_max_N_subcol`
+    ql, target_mean, target_flux = _ranked_case(N_subcol, N_ql_subcol, 0)
+    _, info = generate_ranked_w(ql, N_subcol, target_mean, target_flux, *params, seed=0, swap_max_N_subcol=10)
+    assert info["n_swaps"] == 0
+
+
+def test_ranked_w_reproducible_with_seed():
+    params = SCENARIOS["sc1"]
+    ql, target_mean, target_flux = _ranked_case(100, 40, 2, params)
+    w1, _ = generate_ranked_w(ql, 100, target_mean, target_flux, *params, seed=3)
+    w2, _ = generate_ranked_w(ql, 100, target_mean, target_flux, *params, seed=3)
+    w3, _ = generate_ranked_w(ql, 100, target_mean, target_flux, *params, seed=4)
+    np.testing.assert_array_equal(w1, w2)
+    assert not np.array_equal(w1, w3)

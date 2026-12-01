@@ -9,6 +9,7 @@ in cloudy boundary layers: Joint probability density functions. J. Atmos. Sci., 
 """
 import numpy as np
 import xarray as xr
+from scipy.special import ndtr
 
 
 def calc_double_gaussian_params_from_moments(w_mean, w_var, w_third, sigma_w_var_tilde=0.4, a_min=0.01, a_max=0.99,
@@ -289,7 +290,7 @@ def set_min_max_outlier(mean1, std1, mean2, std2, weight1, std_num_lim=None, use
     weight1: float
         Weight of the first normal distribution (between 0 and 1).
     std_num_lim: float or None
-        Number of standard deviations from the mean allowed as the outlier limit. If None, using 3.
+        Number of standard deviations from the mean allowed as the outlier limit. If None, using 4.
     use_resolved_dist: bool
         If True, the limits are `std_num_lim` standard deviations of the whole distribution from its mean.
         If False, the limits are `std_num_lim` standard deviations from the means of the individual
@@ -311,7 +312,7 @@ def set_min_max_outlier(mean1, std1, mean2, std2, weight1, std_num_lim=None, use
     dist_std = np.sqrt(weight1 * (std1 ** 2.0 + (mean1 - dist_mean) ** 2) +
                        weight2 * (std2 ** 2.0 + (mean2 - dist_mean) ** 2))
     if std_num_lim is None:
-        std_num_lim = 3
+        std_num_lim = 4
     if use_resolved_dist:
         min_max_outlier = [dist_mean - std_num_lim * dist_std, dist_mean + std_num_lim * dist_std]
     else:
@@ -571,3 +572,283 @@ def generate_constrained_w(ql, N_subcol, target_mean_w, target_ql_w_flux, mean1=
         'attempts': attempts,
         'outliers_count': int(np.sum((w_samples < outlier_min) | (w_samples > outlier_max)))}
     return w_samples, constraint_info
+
+
+def calc_scaled_ks_statistic(w, mean1, std1, mean2, std2, weight1):
+    """
+    Calculates the Kolmogorov-Smirnov statistic of the samples `w` against the CDF of a double normal distribution,
+    multiplied by sqrt(N), where N is the number of samples.
+
+    The statistic itself shrinks as 1 / sqrt(N) even for perfect samples, so the scaled statistic can be compared
+    between sample sizes. For independent samples from the distribution, its median is about 0.83 (the Kolmogorov
+    distribution), and values above about 1.36 are significant at the 5% level. Note that the mean (and a flux)
+    constraint can make the samples closer to the distribution than random samples are (values below 0.83).
+
+    Parameters
+    ----------
+    w: array_like
+        The samples.
+    mean1: float
+        Mean of the first normal distribution.
+    std1: float
+        Standard deviation of the first normal distribution (must be positive).
+    mean2: float
+        Mean of the second normal distribution.
+    std2: float
+        Standard deviation of the second normal distribution (must be positive).
+    weight1: float
+        Weight of the first normal distribution (between 0 and 1).
+
+    Returns
+    -------
+    scaled_ks: float
+        sqrt(N) * D, where D is the maximum absolute difference between the empirical and the target CDFs.
+    """
+    w = np.sort(np.asarray(w, dtype=float))
+    n_samples = len(w)
+    # The target (theoretical) CDF of the double normal distribution at each of the sorted samples (`ndtr` is the
+    # standard normal CDF)
+    cdf = weight1 * ndtr((w - mean1) / std1) + (1 - weight1) * ndtr((w - mean2) / std2)
+    # The empirical CDF of the samples is a staircase that jumps from (i - 1) / N to i / N at the i-th smallest sample
+    # (i = 1, ..., N). Its largest distance from the target CDF is therefore found at the samples: just after a jump
+    # (i / N - cdf) or just before it (cdf - (i - 1) / N). D is the larger of the two. It is the same D that
+    # `scipy.stats.kstest(w, target_cdf)` returns.
+    rank = np.arange(1, n_samples + 1)
+    d_stat = max(np.max(rank / n_samples - cdf), np.max(cdf - (rank - 1) / n_samples))
+    return np.sqrt(n_samples) * d_stat
+
+
+def _swap_w_to_reduce_flux_residual(w, ql, residual, close_enough, max_swaps):
+    """
+    Moves the liquid water flux closer to its target by swapping pairs of w values between subcolumns.
+    In each iteration, all the possible swaps (of a single w value) are evaluated and the one that brings the flux
+    closest to target is made, as long as it makes the flux closer. Swapping only exchanges w values, so the set
+    of w values (and hence their mean and distribution) does not change; only their pairing with ql does.
+
+    The flux is sum(ql * w) / N_subcol - mean(ql) * mean(w) (Larson et al., 2002), and mean(w) does not change when
+    swapping. Therefore, changing sum(ql * w) by some amount changes the flux by that amount divided by N_subcol,
+    and the iteration is done in terms of the sum (see `residual`).
+
+    Parameters
+    ----------
+    w: ndarray of shape (N_subcol,)
+        The w values (the first `len(ql)` correspond to `ql`-containing subcolumns; the others to subcolumns without ql).
+    ql: ndarray of shape (N_ql_subcol,)
+        The ql subcolumn values.
+    residual: float
+        The amount by which sum(ql * w) still has to change for the flux to reach its target, i.e., the required
+        sum(ql * w) minus its current value, which is N_subcol * (target flux - current flux). Positive: the sum has
+        to increase (ql has to be paired with larger w values); negative: it has to decrease.
+    close_enough: float
+        The residual magnitude below which the iteration stops.
+    max_swaps: int
+        Maximum number of swaps.
+
+    Returns
+    -------
+    w: ndarray
+        The w values after the swaps.
+    residual: float
+        The residual after the swaps.
+    n_swaps: int
+        The number of swaps made.
+    """
+    w = w.copy()
+    N_ql_subcol = len(ql)
+    ql_all = np.zeros(len(w))
+    ql_all[:N_ql_subcol] = ql
+    n_swaps = 0
+    # Each iteration makes one w value swap. The loop stops when the residual is small enough, when the maximum number of
+    # swaps was made, or when no swap improves the residual (a local optimum).
+    while n_swaps < max_swaps and abs(residual) > close_enough:
+        # Swapping w[i] (a ql subcolumn) with w[j] (any subcolumn) replaces ql[i] * w[i] + ql_all[j] * w[j] with
+        # ql[i] * w[j] + ql_all[j] * w[i] in sum(ql * w), i.e., it changes the sum by (ql[i] - ql_all[j]) * (w[j] - w[i]).
+        # `change[i, j]` holds this for all the pairs at once (rows: ql subcolumns; columns: all subcolumns).
+        change = (ql[:, None] - ql_all[None, :]) * (w[None, :] - w[:N_ql_subcol, None])
+        # After a swap the residual becomes (residual - change), so the best swap makes it the closest to 0
+        i, j = np.unravel_index(np.argmin(np.abs(residual - change)), change.shape)
+        if abs(residual - change[i, j]) >= abs(residual):  # even the best swap does not improve the residual
+            break
+        w[i], w[j] = w[j], w[i]
+        residual -= change[i, j]
+        n_swaps += 1
+    return w, residual, n_swaps
+
+
+def generate_ranked_w(ql, N_subcol, target_mean_w, target_ql_w_flux, mean1=0, std1=1, mean2=0, std2=1,
+                      weight1=0.5, max_outlier_mag_or_range=None, std_num_lim=None, tolerance=1e-1,
+                      buffer_frac=0.05, max_iter=50, swap_max_N_subcol=500, max_swaps=25, seed=None):
+    """
+    Generates `N_subcol` samples of the vertical velocity w from a double normal distribution (same constraints and
+    flag convention as `generate_constrained_w`), but resolves the liquid water flux constraint by pairing,
+    instead of by redrawing:
+
+    1. The w values of all `N_subcol` subcolumns are drawn from the distribution subject to the mean constraint only
+       (`generate_constrained_w` without ql values).
+    2. The w values are paired with the subcolumns (the ql values are not modified). The subcolumns are ranked by
+       the score rho * (standardized ql) + sqrt(1 - rho ** 2) * (random noise), where ql is 0 in the subcolumns
+       without ql, and the sorted w values are assigned in that order, such that rho is the correlation of the
+       score with ql. The liquid water flux (Larson et al., 2002), which increases with rho, is matched to the target
+       by bisection on rho (-1: the largest w pairs with the smallest ql; 1: the largest w pairs with the largest ql).
+       The score is the standard construction of a variable with a prescribed correlation to another one(e.g., see
+       Trefethen and Bau III, 1997, ch. 7, https://doi.org/10.1137/1.9780898719574): for a 
+       standardized X and independent standardized noise e, Z = rho * X + sqrt(1 - rho ** 2) * e has unit variance
+       and a correlation of rho with X (a 2x2 Cholesky factor; the basis of Gaussian-copula sampling). Assigning the
+       sorted values in the order of Z is similar in spirit to the rank-reordering of Iman and Conover (1982,
+       https://doi.org/10.1080/03610918208812265). The correlation between the assigned w and ql is not rho, but a
+       monotonic function of it that depends on the shapes of the two distributions, hence the bisection. This
+       specific scheme is a design choice of this module (it was not taken from a reference), and any monotonic
+       interpolation between a random and a sorted ordering would do.
+    3. If `N_subcol` is at most `swap_max_N_subcol`, and the flux is still not within tolerance, pairs of w values
+       are swapped (each time using the swap that reduces the flux error the most). This is needed for small
+       `N_subcol`, in which the flux changes in coarse steps with rho.
+
+    The set of w values, and hence the mean and the distribution of w, is the same for any flux target (only the
+    pairing with ql changes). Therefore, the mean constraint is resolved before the pairing, and only the flux can
+    remain unmet.
+
+    Parameters
+    ----------
+    ql: array_like
+        The `N_ql_subcol` (0 <= N_ql_subcol <= N_subcol) positive ql values (e.g., of subcolumns with non-zero ql).
+    N_subcol: int
+        Total number of w samples to generate (i.e., number of subcolumns).
+    target_mean_w: float
+        Target mean of all `N_subcol` samples, i.e., the grid-box mean of w (e.g., WLARGE) [m s-1].
+    target_ql_w_flux: float
+        Target liquid water flux, mean(w * ql) - mean(w) * mean(ql) [m s-1 kg kg-1]. If there are no ql values, there
+        is no ql constraint and the input is ignored.
+    mean1, std1, mean2, std2, weight1: float
+        Parameters of the double normal distribution (see `generate_constrained_w`).
+    max_outlier_mag_or_range, std_num_lim: None, float, or 2-element list or tuple
+        Outlier limits that are used to resolve the mean constraint (see `generate_constrained_w`).
+    tolerance: float
+        Relative error tolerance of both constraints (see `generate_constrained_w`).
+    buffer_frac: float
+        Fraction of `N_subcol` used as the number of buffer samples that are set to satisfy the mean constraint.
+    max_iter: int
+        Maximum number of bisection iterations on rho.
+    swap_max_N_subcol: int
+        The swap refinement is applied only if `N_subcol` is at most this number (the refinement uses an array
+        of size N_ql_subcol x N_subcol). Setting to 0 turns the refinement off.
+    max_swaps: int
+        Maximum number of swaps in the swap refinement. This is a safety cap: the refinement stops earlier when the
+        flux is within tolerance or no swap improves it, which takes about 0-2 swaps on average for E3SMv3 output (10,
+        30, 50, and 100 gave the same closure in tests, so 25 is well above what is needed).
+    seed: int, numpy.random.Generator, or None
+        Random seed for reproducibility, or a `Generator` that is used (and advanced) directly.
+
+    Returns
+    -------
+    w_samples: ndarray of shape (N_subcol,)
+        The w samples. The first `N_ql_subcol` samples correspond to `ql`.
+    constraint_info: dict
+        Information on the constraint satisfaction, with the same keys and meaning as in `generate_constrained_w`,
+        except for the following:
+
+        - 'flag': bit 4 is set if the flux target is outside the range that the pairing of the w values can reach
+          (in which case the closest end of the range is used). This includes a nonzero flux target in the case of
+          identical ql in all the subcolumns, for which the flux is 0.
+        - 'attempts': number of bisection iterations.
+        - 'rho': the correlation parameter that was used (NaN if not applicable).
+        - 'n_swaps': number of swaps.
+    """
+    rng = np.random.default_rng(seed)
+    ql = np.asarray(ql, dtype=float)
+    N_ql_subcol = len(ql)
+
+    # Step 1: generate the w values of all the subcolumns, subject to the mean constraint only
+    w_all, mean_info = generate_constrained_w(
+        np.zeros(0), N_subcol, target_mean_w, 0.0, mean1, std1, mean2, std2, weight1,
+        max_outlier_mag_or_range=max_outlier_mag_or_range, std_num_lim=std_num_lim, tolerance=tolerance,
+        buffer_frac=buffer_frac, seed=rng)
+    w_sorted = np.sort(w_all)
+    mean_w = mean_info['actual_mean_w']  # the pairing does not change the mean
+    mean_flag = mean_info['flag'] & 1
+
+    # The liquid water flux is mean(w * ql) - mean(w) * mean(ql) (ql is 0 in subcolumns without ql), as in Larson et al.
+    # (2002). Its largest possible magnitude is std(ql) * std(w) (perfect correlation).
+    ql_all = np.zeros(N_subcol)
+    ql_all[:N_ql_subcol] = ql
+    ql_mean = np.sum(ql) / N_subcol
+    ql_std = np.sqrt(max(np.sum(ql ** 2) / N_subcol - ql_mean ** 2, 0.0))
+    _, _, dist_std = set_min_max_outlier(mean1, std1, mean2, std2, weight1, std_num_lim)
+    flux_bound = ql_std * dist_std
+    flux_scale = abs(target_ql_w_flux) if target_ql_w_flux != 0 else flux_bound  # the scale of the relative error
+    close_enough = 0.1 * tolerance * flux_scale  # the flux error at which the search stops
+
+    def _flux(w_assigned):
+        return np.sum(ql * w_assigned[:N_ql_subcol]) / N_subcol - ql_mean * mean_w
+
+    def _finalize(w_assigned, actual_flux, infeasible, rho, n_iter, n_swaps):
+        diff = actual_flux - target_ql_w_flux
+        rel_error = diff / flux_scale if flux_scale > 0 else diff
+        flag = mean_flag | (2 if abs(rel_error) >= tolerance else 0) | (4 if infeasible else 0)
+        return w_assigned, {
+            'flag': flag,
+            'mean_rel_error': mean_info['mean_rel_error'],
+            'ql_w_flux_rel_error': rel_error,
+            'ql_w_flux_norm_error': diff / flux_bound if flux_bound > 0 else np.nan,
+            'actual_mean_w': mean_w,
+            'actual_ql_w_flux': actual_flux,
+            'attempts': n_iter,
+            'outliers_count': mean_info['outliers_count'],
+            'rho': rho,
+            'n_swaps': n_swaps}
+
+    if N_ql_subcol == 0:  # without ql values the flux is 0 by definition, so there is no ql constraint to evaluate
+        w_assigned, info = _finalize(rng.permutation(w_sorted), 0.0, False, np.nan, 0, 0)
+        info['ql_w_flux_rel_error'], info['ql_w_flux_norm_error'] = np.nan, np.nan
+        info['flag'] = mean_flag
+        return w_assigned, info
+    if ql_std == 0:  # identical ql in all the subcolumns: the flux is 0 for any pairing
+        return _finalize(rng.permutation(w_sorted), 0.0, target_ql_w_flux != 0, np.nan, 0, 0)
+
+    ql_standardized = (ql_all - ql_mean) / ql_std
+    # The score of a subcolumn is rho * ql_standardized + sqrt(1 - rho ** 2) * noise (see the docstring): it has a unit
+    # variance and a correlation of rho with ql, whatever the distribution of ql is.
+    # The noise is needed for two reasons. (1) Without it, the ranking is the same for any rho > 0 (sorted) and for any
+    # rho < 0 (anti-sorted), so only the two extreme fluxes could be reached. The noise makes the pairing change
+    # gradually from random (rho = 0) to sorted (|rho| = 1). (2) ql has many ties (e.g., all the subcolumns without ql),
+    # which the noise breaks randomly instead of by subcolumn index (which would pair w with the subcolumn order).
+    # It is drawn once, so the flux varies smoothly with rho.
+    noise = rng.standard_normal(N_subcol)
+
+    def _assign(rho):
+        # The subcolumns with higher scores get higher w values. rho = 1 pairs the largest w with the largest ql,
+        # rho = -1 pairs the largest w with the smallest ql, and rho = 0 is a random pairing.
+        w_assigned = np.empty(N_subcol)
+        w_assigned[np.argsort(rho * ql_standardized + np.sqrt(1 - rho ** 2) * noise)] = w_sorted
+        return w_assigned
+
+    # The flux that the pairing can reach is between the fluxes of the anti-sorted and the sorted pairings
+    w_min, w_max = _assign(-1.0), _assign(1.0)
+    flux_min, flux_max = _flux(w_min), _flux(w_max)
+    if not flux_min <= target_ql_w_flux <= flux_max:  # unreachable: using the closest end of the range
+        below = target_ql_w_flux < flux_min
+        return _finalize(w_min if below else w_max, flux_min if below else flux_max, True,
+                         -1.0 if below else 1.0, 0, 0)
+
+    # Bisection on rho (keeping the best result)
+    lo, hi = -1.0, 1.0
+    best_error, w_best, flux_best, rho_best = np.inf, None, None, np.nan
+    n_iter = 0
+    for n_iter in range(1, max_iter + 1):
+        rho = 0.5 * (lo + hi)
+        w_assigned = _assign(rho)
+        actual_flux = _flux(w_assigned)
+        error = abs(actual_flux - target_ql_w_flux)
+        if error < best_error:
+            best_error, w_best, flux_best, rho_best = error, w_assigned, actual_flux, rho
+        if error <= close_enough:
+            break
+        lo, hi = (lo, rho) if actual_flux > target_ql_w_flux else (rho, hi)
+
+    # Swap refinement (small N_subcol, in which the flux changes in coarse steps with rho)
+    n_swaps = 0
+    if best_error >= tolerance * flux_scale and N_subcol <= swap_max_N_subcol:
+        residual = N_subcol * (target_ql_w_flux - flux_best)
+        w_best, _, n_swaps = _swap_w_to_reduce_flux_residual(
+            w_best, ql, residual, close_enough=N_subcol * close_enough, max_swaps=max_swaps)
+        flux_best = _flux(w_best)
+    return _finalize(w_best, flux_best, False, rho_best, n_iter, n_swaps)
