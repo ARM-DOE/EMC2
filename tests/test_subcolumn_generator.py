@@ -1,4 +1,5 @@
 import emc2
+import inspect
 import pytest
 import numpy as np
 import xarray as xr
@@ -345,12 +346,70 @@ def test_set_sub_col_w_parallel_modes_are_equivalent(method):
             np.testing.assert_array_equal(results[label][name], results["serial"][name], err_msg=label + " " + name)
 
 
+def _subcolumn_pipeline(parallel, seed, n_time=3, N_columns=16, **kwargs):
+    """Runs the random subcolumn steps (stratiform and precipitation fractions, q) on a multi-time model."""
+    my_model = emc2.core.model.TestAllStratiform()
+    my_model.ds = xr.concat([my_model.ds] * n_time, dim="time", data_vars="minimal", coords="minimal",
+                            compat="override")
+    my_model.ds["cldsscl"] = my_model.ds["cldsscl"] * 0.5  # partial cloud fraction, so the subcolumns differ
+    sub = emc2.simulator.subcolumn
+    my_model = sub.set_convective_sub_col_frac(my_model, 'cl', N_columns=N_columns)
+    my_model = sub.set_convective_sub_col_frac(my_model, 'ci', N_columns=N_columns)
+    my_model = sub.set_stratiform_sub_col_frac(my_model, use_rad_logic=False, parallel=parallel, seed=seed, **kwargs)
+    for is_conv in (False, True):
+        my_model = sub.set_precip_sub_col_frac(my_model, is_conv=is_conv, use_rad_logic=False, parallel=parallel,
+                                               seed=seed, **kwargs)
+    for hyd_type in ("cl", "ci"):
+        my_model = sub.set_q_n(my_model, hyd_type, is_conv=False, qc_flag=True, use_rad_logic=False,
+                               parallel=parallel, seed=seed, **kwargs)
+    names = [x for x in my_model.ds.variables if x.startswith(("strat_frac_subcolumns_", "strat_q_subcolumns_"))]
+    return {name: my_model.ds[name].values.copy() for name in names}
+
+
+def test_random_subcolumn_steps_are_equivalent_in_all_parallel_modes():
+    results = {label: _subcolumn_pipeline(seed=5, **kws) for label, kws in (
+        ("serial", dict(parallel=False)), ("dask", dict(parallel=True)), ("processes", dict(parallel="processes")),
+        ("processes_chunk", dict(parallel="processes", chunk=2)))}
+    assert len(results["serial"]) >= 6
+    assert results["serial"]["strat_frac_subcolumns_cl"].any()
+    for label in ("dask", "processes", "processes_chunk"):
+        for name, values in results["serial"].items():
+            np.testing.assert_array_equal(results[label][name], values, err_msg=label + " " + name)
+    other = _subcolumn_pipeline(parallel=False, seed=6)  # a different seed gives different subcolumns
+    assert any(not np.array_equal(other[name], values) for name, values in results["serial"].items())
+    # the time steps are not copies of each other (independent random numbers)
+    cl = results["serial"]["strat_frac_subcolumns_cl"]
+    assert not (np.array_equal(cl[:, 0], cl[:, 1]) and np.array_equal(cl[:, 1], cl[:, 2]))
+
+
 def test_set_sub_col_w_parallel_modes_without_seed():
     my_model = _multi_time_model_for_w_sampling(n_time=2, N_columns=8)
     for par_kws in dict(parallel=False), dict(parallel=True), dict(parallel="processes"):
-        out = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, **par_kws).ds
+        out = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, seed=None, **par_kws).ds
         assert (out["strat_w_flag"].values >= 0).any()
         assert np.isfinite(out["strat_w_subcolumns"].values).any()
+    # seed=None is not reproducible
+    w1, w2 = (emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, seed=None, parallel=False)
+              .ds["strat_w_subcolumns"].values.copy() for _ in range(2))
+    assert not np.array_equal(w1[np.isfinite(w1)], w2[np.isfinite(w2)])
+
+
+def test_default_seed_is_reproducible():
+    # the default seed (0) gives the same results in every run, for all the random steps
+    for func in (emc2.simulator.subcolumn.set_stratiform_sub_col_frac, emc2.simulator.subcolumn.set_precip_sub_col_frac,
+                 emc2.simulator.subcolumn.set_q_n, emc2.simulator.subcolumn.set_sub_col_w,
+                 emc2.simulator.main.make_simulated_data):
+        assert inspect.signature(func).parameters["seed"].default == 0
+    first = _subcolumn_pipeline(parallel=False, seed=0)
+    again = _subcolumn_pipeline(parallel=True, seed=0)
+    for name, values in first.items():
+        np.testing.assert_array_equal(again[name], values)
+    my_model = _multi_time_model_for_w_sampling(n_time=2, N_columns=8)
+    w1 = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, parallel=False).ds[
+        "strat_w_subcolumns"].values.copy()
+    w2 = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, parallel=True).ds[
+        "strat_w_subcolumns"].values.copy()
+    np.testing.assert_array_equal(w1, w2)
 
 
 def test_set_sub_col_w_large_scale_mode():

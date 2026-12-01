@@ -9,7 +9,7 @@ from .classification import lidar_classify_phase, lidar_emulate_cosp_phase, rada
 
 def make_simulated_data(model, instrument, N_columns, do_classify=False, unstack_dims=False,
                         skip_subcol_gen=False, finalize_fields=False, calc_spectral_width=True,
-                        single_pass_spectral_width=True, subcol_gen_only=False, seed=None,
+                        single_pass_spectral_width=True, subcol_gen_only=False, seed=0,
                         **kwargs):
     """
     This procedure will make all of the subcolumns and simulated data for each model column.
@@ -54,13 +54,10 @@ def make_simulated_data(model, instrument, N_columns, do_classify=False, unstack
     subcol_gen_only: bool
         If True, only returns mass and number distributed among subcolumns and skips moment calculations
     seed: int or None
-        Random seed for reproducibility of the subcolumn generator. None (default) gives
-        non-reproducible results with fully independent draws — best for production science
-        runs. With an integer seed and parallel=False, a single global seed is applied before
-        the timestep loop (serial-only, statistically independent timesteps). With
-        an integer seed and parallel=True/'processes', each worker seeds with seed+tt
-        (parallel-safe, with a weak cross-timestep correlation). See the seeding note in
-        subcolumn.py for full details.
+        Random seed (a non-negative integer) for reproducibility of the subcolumn generator. The default (0) gives
+        the same results in every run; None gives non-reproducible results. For an integer seed, the results are identical for any `parallel`
+        setting, since the random numbers of each voxel are derived from the seed, the time index, and the
+        height index only. See the seeding note in subcolumn.py for full details.
     Additional keyword arguments are passed into :func:`emc2.simulator.calc_lidar_moments` or
     :func:`emc2.simulator.calc_radar_moments`
 

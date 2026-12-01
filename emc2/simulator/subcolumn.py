@@ -1,5 +1,6 @@
 import functools
 import os
+import zlib
 from concurrent.futures import ProcessPoolExecutor
 import dask.bag as db
 from dask.diagnostics import ProgressBar
@@ -10,6 +11,19 @@ from tqdm.auto import tqdm
 
 from .clubb_utils import (calc_double_gaussian_params, calc_ql_w_flux, calc_scaled_ks_statistic,
                           generate_constrained_w, generate_ranked_w)
+
+
+def _get_root_seed(seed):
+    """The root seed shared by all the workers: `seed` if given, otherwise a new random entropy."""
+    return int(seed) if seed is not None else int(np.random.SeedSequence().entropy)
+
+
+def _voxel_rng(root_seed, stream, tt, j):
+    """
+    A random generator that depends only on the root seed, the name of the random stream (the processing step), the
+    time index and the height index, so the results do not depend on how the time steps are distributed.
+    """
+    return np.random.default_rng(np.random.SeedSequence([root_seed, zlib.crc32(stream.encode()), tt, j]))
 
 
 def set_convective_sub_col_frac(model, hyd_type, N_columns=None, use_rad_logic=True,
@@ -98,7 +112,7 @@ def set_convective_sub_col_frac(model, hyd_type, N_columns=None, use_rad_logic=T
 
 
 def set_stratiform_sub_col_frac(model, N_columns=None, use_rad_logic=True, parallel=True, chunk=None,
-                                q_trunc_thresh=1e-18, seed=None):
+                                q_trunc_thresh=1e-18, seed=0):
     """
     Sets the hydrometeor fraction due to stratiform cloud particles in each subcolumn.
 
@@ -127,13 +141,10 @@ def set_stratiform_sub_col_frac(model, N_columns=None, use_rad_logic=True, paral
     q_trunc_thresh: float
         truncation value for q. Smaller values will be treated as 0.
     seed: int or None
-        Random seed for reproducibility. None (default) gives non-reproducible results
-        with fully independent draws — best for production science runs. With an integer
-        seed and parallel=False, a single global seed is set before the timestep loop
-        (serial-only, statistically independent timesteps). With an integer seed
-        and parallel=True/'processes', each worker seeds with seed+tt
-        (parallel-safe, with a weak cross-timestep correlation). See the seeding note
-        above _randperm for full details.
+        Random seed (a non-negative integer) for reproducibility. The default (0) gives the same results in every run.
+        None gives non-reproducible results. For an integer seed, the results are identical for any `parallel`
+        setting (and `chunk`), since the random numbers of each voxel are derived from the seed, the time index, and
+        the height index only (see the seeding note above `_randperm`).
 
     Returns
     -------
@@ -204,8 +215,7 @@ def set_stratiform_sub_col_frac(model, N_columns=None, use_rad_logic=True, paral
             _allocate_strat_sub_col,
             conv_profs=conv_profs, full_overcast_cl_ci=full_overcast_cl_ci,
             data_frac1=data_frac1, data_frac2=data_frac2, N_columns=N_columns,
-            overlapping_cloud=overlapping_cloud,
-            seed=seed if parallel else None)
+            overlapping_cloud=overlapping_cloud, root_seed=_get_root_seed(seed))
 
         t_dim = data_frac1.shape[0]
         if parallel == 'processes':
@@ -219,8 +229,6 @@ def set_stratiform_sub_col_frac(model, N_columns=None, use_rad_logic=True, paral
             with ProgressBar():
                 my_tuple = tt_bag.map(_allocate_strat_sub_cols).compute()
         else:
-            if seed is not None:
-                np.random.seed(seed)
             my_tuple = list(map(_allocate_strat_sub_cols, range(t_dim)))
 
         full_overcast_cl_ci += np.sum([x[0] for x in my_tuple])
@@ -250,7 +258,7 @@ def set_stratiform_sub_col_frac(model, N_columns=None, use_rad_logic=True, paral
 
 def set_precip_sub_col_frac(model, is_conv, N_columns=None, use_rad_logic=True,
                             parallel=True, chunk=None,
-                            precip_types=["pl", "pi"], q_trunc_thresh=1e-18, seed=None):
+                            precip_types=["pl", "pi"], q_trunc_thresh=1e-18, seed=0):
     """
     Sets the hydrometeor fraction due to precipitation in each subcolumn. This
     module works for both stratiform and convective precipitation.
@@ -283,13 +291,10 @@ def set_precip_sub_col_frac(model, is_conv, N_columns=None, use_rad_logic=True,
     q_trunc_thresh: float
         truncation value for q. Smaller values will be treated as 0.
     seed: int or None
-        Random seed for reproducibility. None (default) gives non-reproducible results
-        with fully independent draws — best for production science runs. With an integer
-        seed and parallel=False, a single global seed is set before the timestep loop
-        (serial-only, statistically independent timesteps). With an integer seed
-        and parallel=True/'processes', each worker seeds with seed+tt
-        (parallel-safe, with a weak cross-timestep correlation). See the seeding note
-        above _randperm for full details.
+        Random seed (a non-negative integer) for reproducibility. The default (0) gives the same results in every run.
+        None gives non-reproducible results. For an integer seed, the results are identical for any `parallel`
+        setting (and `chunk`), since the random numbers of each voxel are derived from the seed, the time index, and
+        the height index only (see the seeding note above `_randperm`).
 
     Returns
     -------
@@ -398,8 +403,8 @@ def set_precip_sub_col_frac(model, is_conv, N_columns=None, use_rad_logic=True,
             _allocate_precip_sub_col,
             cond=cond, N_columns=N_columns, data_frac=data_frac, PF_val=PF_val,
             precip_exist=precip_exist, full_overcast_pl_pi=full_overcast_pl_pi,
-            overlapping_cloud=overlapping_cloud,
-            seed=seed if parallel else None)
+            overlapping_cloud=overlapping_cloud, root_seed=_get_root_seed(seed),
+            stream="precip_conv" if is_conv else "precip_strat")
 
         t_dim = data_frac[0].shape[0]
         if parallel == 'processes':
@@ -413,8 +418,6 @@ def set_precip_sub_col_frac(model, is_conv, N_columns=None, use_rad_logic=True,
             with ProgressBar():
                 my_tuple = tt_bag.map(_allocate_precip_sub_cols).compute()
         else:
-            if seed is not None:
-                np.random.seed(seed)
             my_tuple = list(map(_allocate_precip_sub_cols, range(t_dim)))
 
         full_overcast_pl_pi += np.sum([x[0] for x in my_tuple])
@@ -442,7 +445,7 @@ def set_precip_sub_col_frac(model, is_conv, N_columns=None, use_rad_logic=True,
 
 
 def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_rad_logic=True,
-            parallel=True, chunk=None, q_trunc_thresh=1e-18, seed=None):
+            parallel=True, chunk=None, q_trunc_thresh=1e-18, seed=0):
     """
 
     This function distributes the mixing ratio and number concentration into the subcolumns.
@@ -481,13 +484,10 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
     q_trunc_thresh: float
         truncation value for q. Smaller values will be treated as 0.
     seed: int or None
-        Random seed for reproducibility. None (default) gives non-reproducible results
-        with fully independent draws — best for production science runs. With an integer
-        seed and parallel=False, a single global seed is set before the timestep loop
-        (serial-only, statistically independent timesteps). With an integer seed
-        and parallel=True/'processes', each worker seeds with seed+tt
-        (parallel-safe, with a weak cross-timestep correlation). See the seeding note
-        above _randperm for full details.
+        Random seed (a non-negative integer) for reproducibility. The default (0) gives the same results in every run.
+        None gives non-reproducible results. For an integer seed, the results are identical for any `parallel`
+        setting (and `chunk`), since the random numbers of each voxel are derived from the seed, the time index, and
+        the height index only (see the seeding note above `_randperm`).
 
     Returns
     -------
@@ -569,8 +569,8 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
             _distribute_cl_q_n_sub_cols = functools.partial(
                 _distribute_cl_q_n,
                 sub_data_frac=sub_data_frac, inv_rel_var=inv_rel_var, N_columns=model.num_subcolumns,
-                tot_hyd_in_sub=tot_hyd_in_sub, q_ic_mean=q_ic_mean,
-                seed=seed if parallel else None)
+                tot_hyd_in_sub=tot_hyd_in_sub, q_ic_mean=q_ic_mean, root_seed=_get_root_seed(seed),
+                stream="q_%s_%s" % ("conv" if is_conv else "strat", hyd_type))
 
             t_dim = data_frac.shape[0]
             if parallel == 'processes':
@@ -584,8 +584,6 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
                 with ProgressBar():
                     my_tuple = tt_bag.map(_distribute_cl_q_n_sub_cols).compute()
             else:
-                if seed is not None:
-                    np.random.seed(seed)
                 my_tuple = list(map(_distribute_cl_q_n_sub_cols, range(t_dim)))
 
             q_profs = np.stack([x for x in my_tuple], axis=1)
@@ -613,7 +611,7 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
 
 def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_flux_constraint="auto",
                   method="auto", rank_min_N_subcol=50, tolerance=1e-1, sample_all_voxels=False,
-                  parallel=True, chunk=None, sampler_kws=None, seed=None):
+                  parallel=True, chunk=None, sampler_kws=None, seed=0):
     """
     Sets the vertical velocity (w) in each stratiform subcolumn, in the field `strat_w_subcolumns`.
 
@@ -673,9 +671,10 @@ def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_
         Additional keyword arguments of the sampler (e.g., `std_num_lim`, `buffer_frac`, `max_iter`, or
         `swap_max_N_subcol` for "rank", and `n_draws_budget` for "retry").
     seed: int or None
-        Random seed for reproducibility. None (default) gives non-reproducible results. Unlike in the other subcolumn
-        functions, the results for a given integer seed are identical for any `parallel` setting (and `chunk`), since
-        the random numbers of each voxel are derived from the seed, the time index, and the height index only.
+        Random seed for reproducibility. The default (0) gives the same results in every run; None gives
+        non-reproducible results. The results for a given integer seed are identical for any `parallel` setting (and
+        `chunk`), since the random numbers of each voxel are derived from the seed, the time index, and the height
+        index only.
 
     Returns
     -------
@@ -753,7 +752,7 @@ def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_
         print(f"Sampling w ({method} method; {ql_w_flux_constraint} flux target) in {int(voxel_mask.sum())} "
               f"of {voxel_mask.size} voxels")
 
-        root_seed = seed if seed is not None else int(np.random.SeedSequence().entropy)  # the same for all workers
+        root_seed = _get_root_seed(seed)  # the same for all workers
         _set_w_in_time_step = functools.partial(
             _set_sub_col_w_time_step,
             ql_sub=model.ds[q_name].values, voxel_mask=voxel_mask, params=params, w_mean=w_mean,
@@ -815,40 +814,27 @@ def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_
 
 
 # ---------------------------------------------------------------------------
-# RANDOM SEEDING — two modes, both exposed via the `seed` parameter in the
-# public functions (default None = non-reproducible, fully independent draws):
+# RANDOM SEEDING — exposed via the `seed` parameter of the public functions (default 0, i.e., reproducible).
 #
-# seed=None  No seeding; each run produces different results.  Best for
-#            production science runs where statistical independence across
-#            timesteps matters.
+# seed=None  Each run produces different results (a new random root seed is drawn
+#            in the main process and shared by all the workers).
 #
-# seed=int, parallel=False  (global seed, serial-only)
-#            np.random.seed(seed) is set once before the timestep loop,
-#            giving a single contiguous RNG stream.  Consecutive timesteps
-#            are statistically independent.  Recommended for testing and
-#            bit-for-bit reproducibility checks in serial mode.
-#            NOT reproducible with parallel=True/'processes' because
-#            Dask threads and subprocesses race on the global RNG state.
-#
-# seed=int, parallel=True/'processes'  (per-timestep seed)
-#            np.random.seed(seed + tt) is called inside each worker so
-#            every timestep always draws from the same RNG state regardless
-#            of execution order.  Fully reproducible under any parallelism
-#            mode; suitable for parallel testing and reproducibility checks.
-#            Trade-off: the RNG restarts each timestep, introducing a weak
-#            structured correlation across timesteps
-#            (worth noting for ensemble studies).
-#
-# `set_sub_col_w` does not follow these modes: the random numbers of each voxel are derived from the seed, the time
-# index, and the height index (numpy SeedSequence), so the results for an integer seed are identical for
-# parallel=False, True/'dask', and 'processes'.
+# seed=int (non-negative)
+#            Fully reproducible, and identical for parallel=False, True/'dask', and
+#            'processes' (and any `chunk`). The random numbers of each voxel come from
+#            its own generator, np.random.default_rng(SeedSequence([root_seed, stream,
+#            time index, height index])), where `stream` identifies the processing step
+#            (stratiform allocation, convective/stratiform precipitation allocation, q
+#            of each hydrometeor type, w), so different steps and voxels are statistically
+#            independent, and nothing depends on the order of execution or on the global
+#            numpy random state.
 # ---------------------------------------------------------------------------
 
 
-def _randperm(x, size=None):
+def _randperm(x, size=None, rng=None):
     if size is None:
         size = len(x)
-    return np.random.choice(x, size=int(size), replace=False).astype(int)
+    return rng.choice(x, size=int(size), replace=False).astype(int)
 
 
 def _setxor(x, y):
@@ -859,10 +845,7 @@ def _setxor(x, y):
 
 def _allocate_strat_sub_col(tt, conv_profs,
                             full_overcast_cl_ci, data_frac1, data_frac2, N_columns, overlapping_cloud,
-                            seed=None):
-    if seed is not None:
-        np.random.seed(seed + tt)
-
+                            root_seed=0):
     strat_profs = np.zeros((2, N_columns, data_frac1.shape[1]), dtype=bool)
 
     for j in range(data_frac1.shape[1] - 2, -1, -1):
@@ -877,6 +860,7 @@ def _allocate_strat_sub_col(tt, conv_profs,
             continue
         elif I_min == I_max:  # This is the case of cl_frac == ci_frac != 1
             I_max = 1
+        rng = _voxel_rng(root_seed, "strat_alloc", tt, j)
         if overlapping_cloud[tt, j]:
             overlying_locs1 = np.flatnonzero(np.logical_and(strat_profs[0, :, j + 1], ~conv_profs[:, tt, j]))
             overlying_locs2 = np.flatnonzero(np.logical_and(strat_profs[1, :, j + 1], ~conv_profs[:, tt, j]))
@@ -890,7 +874,7 @@ def _allocate_strat_sub_col(tt, conv_profs,
 
             if overlying_num[Iover_min] > cld_2_assign[I_max]:
                 if cld_2_assign[I_max] > 0:
-                    rand_locs = _randperm(overlying_num.min(), size=cld_2_assign[I_max])
+                    rand_locs = _randperm(overlying_num.min(), size=cld_2_assign[I_max], rng=rng)
                     inds = overlying_locs_list[Iover_min][rand_locs[0:cld_2_assign[I_min]]]
                     strat_profs[I_min, inds, j] = True
                     inds = overlying_locs_list[Iover_min][rand_locs]
@@ -898,7 +882,7 @@ def _allocate_strat_sub_col(tt, conv_profs,
                 cld_2_assign = np.zeros(2)
             elif overlying_num[Iover_min] > cld_2_assign[I_min]:  # overlying_num[Iover_min] <= cld_2_assign[I_max]
                 if cld_2_assign[I_min] > 0: 
-                    rand_locs = _randperm(overlying_num.min(), size=cld_2_assign[I_min])
+                    rand_locs = _randperm(overlying_num.min(), size=cld_2_assign[I_min], rng=rng)
                     inds = overlying_locs_list[Iover_min][rand_locs]
                     strat_profs[I_min, inds, j] = True
                     inds = overlying_locs_list[Iover_min]
@@ -907,7 +891,7 @@ def _allocate_strat_sub_col(tt, conv_profs,
                 cld_2_assign[I_max] -= overlying_num[Iover_min]
 
                 if over_diff > cld_2_assign[I_max]:  # over_n[Iover_min] < cld_2_assign[I_max] < over_n[Iover_max]
-                    rand_locs = _randperm(over_diff, size=cld_2_assign[I_max])
+                    rand_locs = _randperm(over_diff, size=cld_2_assign[I_max], rng=rng)
                     inds = over_unique_lo[rand_locs]
                     strat_profs[I_max, inds, j] = True
                     cld_2_assign[I_max] = 0.
@@ -921,7 +905,7 @@ def _allocate_strat_sub_col(tt, conv_profs,
                 cld_2_assign -= overlying_num[Iover_min]
 
                 if over_diff > cld_2_assign[I_max]:
-                    rand_locs = _randperm(over_diff, size=cld_2_assign[I_max])
+                    rand_locs = _randperm(over_diff, size=cld_2_assign[I_max], rng=rng)
                     inds = over_unique_lo[rand_locs[0:cld_2_assign[I_min]]]
                     strat_profs[I_min, inds, j] = True
                     inds = over_unique_lo[rand_locs]
@@ -929,7 +913,7 @@ def _allocate_strat_sub_col(tt, conv_profs,
                     cld_2_assign = np.zeros(2)
                 else:
                     if cld_2_assign[I_min] > 0:
-                        rand_locs = _randperm(over_diff, size=cld_2_assign[I_min])
+                        rand_locs = _randperm(over_diff, size=cld_2_assign[I_min], rng=rng)
                         inds = over_unique_lo[rand_locs]
                         strat_profs[I_min, inds, j] = True
                     cld_2_assign[I_min] = 0
@@ -945,7 +929,7 @@ def _allocate_strat_sub_col(tt, conv_profs,
             sprof = strat_profs[I_max, :, :]
             free_locs_max = np.where(np.logical_and(~sprof[:, j], ~conv_profs[:, tt, j]))[0]
             free_num = len(free_locs_max)
-            rand_locs = _randperm(free_num, size=int(cld_2_assign[I_max]))
+            rand_locs = _randperm(free_num, size=int(cld_2_assign[I_max]), rng=rng)
             strat_profs[I_max, free_locs_max[rand_locs], j] = True
             if cld_2_assign[I_min] > 0.:
                 strat_profs[I_min, free_locs_max[rand_locs[0:cld_2_assign[I_min]]], j] = True
@@ -954,9 +938,8 @@ def _allocate_strat_sub_col(tt, conv_profs,
 
 
 def _allocate_precip_sub_col(tt, cond, N_columns, data_frac, PF_val,
-                             precip_exist, full_overcast_pl_pi, overlapping_cloud, seed=None):
-    if seed is not None:
-        np.random.seed(seed + tt)
+                             precip_exist, full_overcast_pl_pi, overlapping_cloud, root_seed=0,
+                             stream="precip_strat"):
     p_strat_profs = np.zeros(
         (N_columns, data_frac[0].shape[1], len(data_frac)), dtype=bool)
 
@@ -970,6 +953,7 @@ def _allocate_precip_sub_col(tt, cond, N_columns, data_frac, PF_val,
             p_strat_profs[:, j, :] = True
             full_overcast_pl_pi += 1
             continue
+        rng = _voxel_rng(root_seed, stream, tt, j)
 
         PF_per_val = [None] * len(data_frac)  # remaining to allocate per precip class
         for i in range(len(data_frac)):
@@ -978,13 +962,13 @@ def _allocate_precip_sub_col(tt, cond, N_columns, data_frac, PF_val,
             overlying_locs = np.where(np.any(p_strat_profs[:, j + 1, :], axis=1))[0]
             overlying_num = len(overlying_locs)
             if overlying_num > PF_val[tt, j]:  # more overlying than the class w/ maximum frac
-                rand_locs = _randperm(overlying_num, PF_val[tt, j])
+                rand_locs = _randperm(overlying_num, PF_val[tt, j], rng=rng)
                 for i in range(len(data_frac)):
                     if precip_exist[i, tt, j]:
                         p_strat_profs[overlying_locs[rand_locs[:PF_per_val[i]]], j, i] = True
                 PF_val[tt, j] = 0
             else:
-                rand_locs = np.random.permutation(overlying_num)  # random before loop to ensure max overlap
+                rand_locs = rng.permutation(overlying_num)  # random before loop to ensure max overlap
                 for i in range(len(data_frac)):
                     if precip_exist[i, tt, j]:
                         if overlying_num > PF_per_val[i]:  # more overlying than current precip class frac
@@ -1002,13 +986,13 @@ def _allocate_precip_sub_col(tt, cond, N_columns, data_frac, PF_val,
                 free_num = len(free_locs)
                 if free_num > 0:
                     if free_num > PF_val[tt, j]:
-                        rand_locs = _randperm(free_num, PF_val[tt, j])
+                        rand_locs = _randperm(free_num, PF_val[tt, j], rng=rng)
                         for i in range(len(data_frac)):
                             if precip_exist[i, tt, j]:
                                 p_strat_profs[free_locs[rand_locs[:PF_per_val[i]]], j, i] = True
                         PF_val[tt, j] = 0
                     else:
-                        rand_locs = np.random.permutation(free_num)  # random before loop to ensure max overlap
+                        rand_locs = rng.permutation(free_num)  # random before loop to ensure max overlap
                         for i in range(len(data_frac)):
                             if precip_exist[i, tt, j]:
                                 if free_num > PF_per_val[i]:  # more free locs than current precip class frac
@@ -1022,11 +1006,9 @@ def _allocate_precip_sub_col(tt, cond, N_columns, data_frac, PF_val,
     return full_overcast_pl_pi, p_strat_profs
 
 
-def _distribute_cl_q_n(tt, sub_data_frac, inv_rel_var, N_columns, tot_hyd_in_sub, q_ic_mean, seed=None):
-    # Random draws here: np.random.permutation (via _randperm) and np.random.gamma.
-    # See the seeding note above _randperm for reproducibility options.
-    if seed is not None:
-        np.random.seed(seed + tt)
+def _distribute_cl_q_n(tt, sub_data_frac, inv_rel_var, N_columns, tot_hyd_in_sub, q_ic_mean, root_seed=0,
+                       stream="q"):
+    # Random draws here: permutation and gamma of the per-voxel generator (see the seeding note above _randperm).
     q_profs = np.zeros((N_columns, q_ic_mean.shape[1]), dtype=float)
     for j in range(q_ic_mean.shape[1]):
         hyd_in_sub_loc = np.where(sub_data_frac[:, tt, j])[0]
@@ -1040,8 +1022,9 @@ def _distribute_cl_q_n(tt, sub_data_frac, inv_rel_var, N_columns, tot_hyd_in_sub
             alpha = inv_rel_var[tt, j] / q_ic_mean[tt, j]
             a = inv_rel_var[tt, j]
             b = 1 / alpha
-            randlocs = np.random.permutation(tot_hyd_in_sub[tt, j])
-            rand_gamma_vals = np.random.gamma(a, b, tot_hyd_in_sub[tt, j])  # extra entry 2 prevent indexing issues
+            rng = _voxel_rng(root_seed, stream, tt, j)
+            randlocs = rng.permutation(tot_hyd_in_sub[tt, j])
+            rand_gamma_vals = rng.gamma(a, b, tot_hyd_in_sub[tt, j])  # extra entry 2 prevent indexing issues
             valid_vals = False
             counter_4_valid = 0
             while not valid_vals:  # Finding first index w/ random value sum > cell mean --> randomize up to there
