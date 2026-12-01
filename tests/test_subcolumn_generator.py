@@ -394,6 +394,34 @@ def test_set_sub_col_w_parallel_modes_without_seed():
     assert not np.array_equal(w1[np.isfinite(w1)], w2[np.isfinite(w2)])
 
 
+def test_set_q_n_relvar_convention():
+    # E3SM's RELVAR is the gamma shape (inverse relative variance): the relative variance of the in-cloud ql among the
+    # subcolumns is 1 / RELVAR. For a relative variance field, the shape is 1 / field.
+    sub = emc2.simulator.subcolumn
+    shape = 4.0
+
+    def _median_rel_var(is_inverse, field_value):
+        my_model = emc2.core.model.TestAllStratiform()
+        my_model.strat_relvar_name = "RELVAR"
+        my_model.strat_relvar_is_inverse = is_inverse
+        my_model.ds["RELVAR"] = xr.DataArray(np.full(my_model.ds["z"].shape, field_value), dims=("time", "height"))
+        my_model = sub.set_convective_sub_col_frac(my_model, 'cl', N_columns=300)
+        my_model = sub.set_convective_sub_col_frac(my_model, 'ci', N_columns=300)
+        my_model = sub.set_stratiform_sub_col_frac(my_model, use_rad_logic=False, parallel=False, seed=1)
+        my_model = sub.set_q_n(my_model, "cl", is_conv=False, qc_flag=True, use_rad_logic=False, parallel=False,
+                               seed=1)
+        ql = my_model.ds["strat_q_subcolumns_cl"].values[:, 0, :]
+        has_ql = ql > 0
+        voxels = np.flatnonzero(has_ql.sum(axis=0) >= 100)
+        assert len(voxels) > 5
+        return np.median([ql[has_ql[:, k], k].var() / ql[has_ql[:, k], k].mean() ** 2 for k in voxels])
+
+    assert _median_rel_var(True, shape) == pytest.approx(1 / shape, rel=0.3)  # the field is the shape
+    assert _median_rel_var(False, 1 / shape) == pytest.approx(1 / shape, rel=0.3)  # the field is the relative variance
+    assert _median_rel_var(False, shape) == pytest.approx(shape, rel=0.5)  # (the field is used as a relative variance)
+    assert not emc2.core.model.TestAllStratiform().strat_relvar_is_inverse  # the default convention
+
+
 def test_default_seed_is_reproducible():
     # the default seed (0) gives the same results in every run, for all the random steps
     for func in (emc2.simulator.subcolumn.set_stratiform_sub_col_frac, emc2.simulator.subcolumn.set_precip_sub_col_frac,

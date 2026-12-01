@@ -466,8 +466,9 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
     inv_rel_var: float
         The inverse of the relative subgrid qc PDF variance in Morrison and Gettleman (2008)
         Using the default value of 1 if the relative variance field exists in the `Model` object
-        dataset. In such a case where the relative variance field exists, setting:
-        `inv_rel_var = 1 / rel_var` where `rel_var` is the data field.
+        dataset. In such a case where the relative variance field exists, it is used instead: the
+        field itself if `model.strat_relvar_is_inverse` (e.g., E3SM's RELVAR, which is the gamma shape
+        parameter), otherwise `inv_rel_var = 1 / rel_var` where `rel_var` is the data field.
     use_rad_logic: bool
         When True using the cloud fraction utilized in a model radiative scheme and also implementing
         uniformly distributed qc (setting qc_flag to False) to maintain radiation scheme logic.
@@ -558,7 +559,9 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
             # First, set `inv_rel_var` if relative variance field is available in mode output (and relevant)
             if model.strat_relvar_name in model.ds.keys():
                 print(f"Found relative variance field ({model.strat_relvar_name}) in dataset - using it!")
-                inv_rel_var = 1.0 / model.ds[model.strat_relvar_name].values
+                inv_rel_var = model.ds[model.strat_relvar_name].values
+                if not getattr(model, "strat_relvar_is_inverse", False):
+                    inv_rel_var = 1.0 / inv_rel_var
             if isinstance(inv_rel_var, (float, int)):  # setting as array
                 inv_rel_var = np.full(q_array.shape, inv_rel_var)
 
