@@ -8,6 +8,9 @@ import xarray as xr
 from time import time
 from tqdm.auto import tqdm
 
+from .clubb_utils import (calc_double_gaussian_params, calc_ql_w_flux, calc_scaled_ks_statistic,
+                          generate_constrained_w, generate_ranked_w)
+
 
 def set_convective_sub_col_frac(model, hyd_type, N_columns=None, use_rad_logic=True,
                                 q_trunc_thresh=1e-18):
@@ -608,6 +611,187 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
     return model
 
 
+def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_flux_constraint="auto",
+                  method="auto", rank_min_N_subcol=50, tolerance=1e-1, sample_all_voxels=False,
+                  sampler_kws=None, seed=None):
+    """
+    Sets the vertical velocity (w) in each stratiform subcolumn, in the field `strat_w_subcolumns`.
+
+    With `w_mode="sgs"` (sub-grid-scale variability, per CLUBB), w of each voxel is sampled from the double-Gaussian
+    PDF that is diagnosed from the CLUBB moments of w (see `emc2.simulator.clubb_utils`), subject to two constraints:
+    the mean of w over the subcolumns equals the large-scale w of the grid box, and the liquid water flux, i.e.,
+    <w'ql'> (the covariance between w and ql), equals a target. The ql values (`strat_q_subcolumns_cl`) are never
+    modified. The constraints can fail (e.g., the target flux is larger than the sampled ql and w can carry), which is
+    reported in the flag array.
+
+    Note: Keep in mind that the CLUBB fields are not necessarily fully consistent with the ql of the model output.
+
+    With `w_mode="large_scale"`, the large-scale w of the grid box (`model.w_field`) is used in all the subcolumns, so
+    there is no sub-grid-scale variability and no CLUBB fields are required.
+
+    Parameters
+    ----------
+    model: :py:func: `emc2.core.Model`
+        The model, in which the stratiform subcolumn fractions and q must already be generated.
+    clubb_kws: dict or None
+        CLUBB-specific names (see `emc2.simulator.clubb_utils.calc_double_gaussian_params` and `calc_ql_w_flux`).
+        If None, using the `clubb_kws` attribute of the model (if defined). Only used for `w_mode="sgs"`.
+    w_mode: str
+        "sgs" - sampling w in the subcolumns following the CLUBB PDF (see above).
+        "large_scale" - using the large-scale w, `model.w_field`, in all the subcolumns.
+        If the model has a single subcolumn, "large_scale" is used.
+    use_rad_logic: bool
+        Should be the same as used to generate the subcolumn q. If True, ql is uniform among the subcolumns that have
+        ql (the radiation scheme logic), so the liquid water flux that CLUBB reports cannot generally be reproduced
+        (e.g., it is 0 in an overcast voxel). See `ql_w_flux_constraint`.
+    ql_w_flux_constraint: str
+        The target liquid water flux: "clubb" - the flux that CLUBB reports (`calc_ql_w_flux`), "zero" - a zero flux
+        (w and ql are uncorrelated). If ql is the same in all the subcolumns that have ql (`use_rad_logic=True`), a zero
+        flux is equivalent to requiring that the mean of w over the subcolumns that have ql equals the large-scale w,
+        which is a much weaker constraint than the flux that CLUBB reports. "auto" uses "zero" if
+        `use_rad_logic` and "clubb" otherwise.
+    method: str
+        The sampler: "rank" (`clubb_utils.generate_ranked_w`: w is drawn first and then paired with ql), "retry"
+        (`clubb_utils.generate_constrained_w`: w of the ql subcolumns is redrawn until the flux closes), or "auto" -
+        using "rank" if the number of subcolumns is at least `rank_min_N_subcol`, and "retry" otherwise.
+    rank_min_N_subcol: int
+        See `method`.
+    tolerance: float
+        Relative error tolerance of the mean and the liquid water flux constraints (see
+        `emc2.simulator.clubb_utils.generate_constrained_w`).
+    sample_all_voxels: bool
+        If False, w is sampled only in the voxels in which there are hydrometeors in at least one subcolumn (other
+        voxels are NaN). If True, w is sampled in all voxels (useful for diagnostics; slower).
+    sampler_kws: dict or None
+        Additional keyword arguments of the sampler (e.g., `std_num_lim`, `buffer_frac`, `max_iter`, or
+        `swap_max_N_subcol` for "rank", and `n_draws_budget` for "retry").
+    seed: int or None
+        Random seed for reproducibility. None (default) gives non-reproducible results.
+
+    Returns
+    -------
+    model: :py:func: `emc2.core.Model`
+        The Model object with the following fields added to `model.ds`:
+
+        - `strat_w_subcolumns` [m s-1]: w in each subcolumn (float32).
+        - For `w_mode="sgs"` only, per voxel: `strat_w_flag` (int8; -1 - w was not sampled; otherwise a bitmask: 1 - the
+          mean constraint is not within tolerance, 2 - the flux constraint is not within tolerance, 4 - the flux target
+          is infeasible, 8 - the CLUBB fields are not valid, so the large-scale w is used), `strat_w_mean_rel_error`
+          and `strat_w_ql_w_flux_rel_error` (the signed relative errors), and `strat_w_ks` (the scaled
+          Kolmogorov-Smirnov statistic of the samples against the target PDF.
+    """
+    if w_mode not in ("sgs", "large_scale"):
+        raise ValueError(f"w_mode must be 'sgs' or 'large_scale'; got {w_mode!r}")
+    if method not in ("auto", "rank", "retry"):
+        raise ValueError(f"method must be 'auto', 'rank', or 'retry'; got {method!r}")
+    if ql_w_flux_constraint not in ("auto", "clubb", "zero"):
+        raise ValueError(f"ql_w_flux_constraint must be 'auto', 'clubb', or 'zero'; got {ql_w_flux_constraint!r}")
+    q_name = "strat_q_subcolumns_cl"
+    if q_name not in model.ds.variables.keys():
+        raise KeyError("stratiform cloud water mixing ratio must be generated first!")
+    if clubb_kws is None:
+        clubb_kws = getattr(model, "clubb_kws", None)
+
+    N_columns = model.num_subcolumns
+    dims = model.ds[q_name].dims  # (subcolumn, time, height)
+    voxel_dims = dims[1:]
+    if w_mode == "sgs" and N_columns == 1:
+        print("num_subcolumns == 1 (subcolumn generator turned off); using the large-scale w")
+        w_mode = "large_scale"
+    t0 = time()
+
+    if w_mode == "large_scale":
+        large_scale_w_name = getattr(model, "w_field", "")  # the attribute is not defined in all Model versions
+        if large_scale_w_name and large_scale_w_name in model.ds.variables.keys():
+            w_mean_name = large_scale_w_name
+        elif clubb_kws is not None and clubb_kws.get("w_mean_name") in model.ds.variables.keys():
+            w_mean_name = clubb_kws["w_mean_name"]
+        else:
+            raise ValueError("The large-scale w field is not available; set the model 'w_field' attribute")
+        w_mean = model.ds[w_mean_name].transpose(*voxel_dims).values.astype(float)
+        w_sub = np.broadcast_to(w_mean, (N_columns,) + w_mean.shape).astype(np.float32)
+        model.ds = model.ds.drop_vars(
+            [x for x in ("strat_w_flag", "strat_w_mean_rel_error", "strat_w_ql_w_flux_rel_error", "strat_w_ks")
+             if x in model.ds.variables.keys()])
+        attrs = {"w_mode": w_mode, "large-scale w field": w_mean_name}
+    else:
+        if clubb_kws is None:
+            raise ValueError("CLUBB field names must be provided via the 'clubb_kws' input or the model attribute")
+        if ql_w_flux_constraint == "auto":
+            ql_w_flux_constraint = "zero" if use_rad_logic else "clubb"
+        if method == "auto":
+            method = "rank" if N_columns >= rank_min_N_subcol else "retry"
+        model = calc_double_gaussian_params(model, clubb_kws=clubb_kws)
+        params = {name: model.ds[name].transpose(*voxel_dims).values.astype(float)
+                  for name in ("w_gauss_weight1", "w_gauss_mean1", "w_gauss_mean2", "w_gauss_sigma")}
+        w_mean_name = clubb_kws["w_mean_name"]
+        w_mean = model.ds[w_mean_name].transpose(*voxel_dims).values.astype(float)
+        if ql_w_flux_constraint == "clubb":
+            model = calc_ql_w_flux(model, clubb_kws=clubb_kws)
+            flux_target = model.ds["w_ql_flux"].transpose(*voxel_dims).values.astype(float)
+        else:
+            flux_target = np.zeros_like(w_mean)
+
+        # The voxels to process
+        if sample_all_voxels:
+            voxel_mask = np.ones(w_mean.shape, dtype=bool)
+        else:
+            voxel_mask = np.zeros(w_mean.shape, dtype=bool)
+            for hyd_type in model.hyd_types:
+                frac_name = "strat_frac_subcolumns_%s" % hyd_type
+                if frac_name in model.ds.variables.keys():
+                    voxel_mask |= model.ds[frac_name].transpose(*dims).values.any(axis=0)  # any hydrometeor-containing subcol
+        print(f"Sampling w ({method} method; {ql_w_flux_constraint} flux target) in {int(voxel_mask.sum())} "
+              f"of {voxel_mask.size} voxels")
+
+        root_seed = seed if seed is not None else int(np.random.SeedSequence().entropy)
+        _set_w_in_time_step = functools.partial(
+            _set_sub_col_w_time_step,
+            ql_sub=model.ds[q_name].values, voxel_mask=voxel_mask, params=params, w_mean=w_mean,
+            flux_target=flux_target, method=method, tolerance=tolerance, root_seed=root_seed,
+            sampler_kws=sampler_kws or {})
+        my_tuple = list(map(_set_w_in_time_step, tqdm(range(voxel_mask.shape[0]), desc="w sampling")))
+
+        w_sub = np.stack([x[0] for x in my_tuple], axis=1)
+        flag = np.stack([x[1] for x in my_tuple], axis=0)
+        mean_error = np.stack([x[2] for x in my_tuple], axis=0)
+        flux_error = np.stack([x[3] for x in my_tuple], axis=0)
+        ks = np.stack([x[4] for x in my_tuple], axis=0)
+        sampled = flag >= 0
+        print(f"Done! total processing time = {time() - t0:.2f}s; both constraints closed in "
+              f"{100 * np.mean(flag[sampled] == 0) if sampled.any() else np.nan:.1f}% of the sampled voxels")
+
+        attrs = {"w_mode": w_mode, "w sampling method": method, "ql_w_flux_constraint": ql_w_flux_constraint,
+                 "tolerance": tolerance, "sample_all_voxels": int(sample_all_voxels),
+                 "seed": -1 if seed is None else seed}
+        model.ds["strat_w_flag"] = xr.DataArray(
+            flag, dims=voxel_dims,
+            attrs={"long_name": "Constraint flag of the w sampling in the subcolumns [stratiform]",
+                   "units": "bitmask",
+                   "description": "-1: w was not sampled. Otherwise, 1: mean of w not within tolerance, 2: liquid "
+                                  "water flux not within tolerance, 4: flux target infeasible, 8: invalid CLUBB "
+                                  "fields so the large-scale w is used"})
+        model.ds["strat_w_mean_rel_error"] = xr.DataArray(
+            mean_error, dims=voxel_dims,
+            attrs={"long_name": "Signed relative error of the mean of w in the subcolumns", "units": "1"})
+        model.ds["strat_w_ql_w_flux_rel_error"] = xr.DataArray(
+            flux_error, dims=voxel_dims,
+            attrs={"long_name": "Signed relative error of the liquid water flux (w-ql covariance) in the subcolumns",
+                   "units": "1"})
+        model.ds["strat_w_ks"] = xr.DataArray(
+            ks, dims=voxel_dims,
+            attrs={"long_name": "Scaled Kolmogorov-Smirnov statistic of w in the subcolumns vs. the target PDF",
+                   "units": "1",
+                   "description": "sqrt(N) * D; the median is about 0.83 for independent samples"})
+
+    model.ds["strat_w_subcolumns"] = xr.DataArray(
+        w_sub, dims=dims,
+        attrs={"long_name": "Vertical velocity in subcolumns [stratiform]", "units": r"$m\ s^{-1}$", **attrs})
+    model.ds.attrs["subcolumn_w_mode"] = w_mode
+
+    return model
+
+
 # ---------------------------------------------------------------------------
 # RANDOM SEEDING — two modes, both exposed via the `seed` parameter in the
 # public functions (default None = non-reproducible, fully independent draws):
@@ -845,3 +1029,46 @@ def _distribute_cl_q_n(tt, sub_data_frac, inv_rel_var, N_columns, tot_hyd_in_sub
                 np.sum(rand_gamma_vals[:-counter_4_valid])) / float(counter_4_valid)
 
     return q_profs
+
+
+def _set_sub_col_w_time_step(tt, ql_sub, voxel_mask, params, w_mean, flux_target, method, tolerance, root_seed,
+                             sampler_kws):
+    """
+    Samples w in the subcolumns of all the voxels of one time step (see `set_sub_col_w`).
+
+    The random numbers of a voxel depend only on `root_seed`, the time index and the height index, so the results do
+    not depend on how the time steps are distributed.
+
+    Returns
+    -------
+    w: ndarray (subcolumn, height) of float32 (NaN where not sampled), flag: int8 (height) (-1 where not sampled),
+    mean_rel_error, ql_w_flux_rel_error, scaled KS statistic: float32 (height).
+    """
+    N_columns, _, N_heights = ql_sub.shape
+    sampler = generate_ranked_w if method == "rank" else generate_constrained_w
+    w_t = np.full((N_columns, N_heights), np.nan, dtype=np.float32)
+    flag_t = np.full(N_heights, -1, dtype=np.int8)
+    mean_error_t = np.full(N_heights, np.nan, dtype=np.float32)
+    flux_error_t = np.full(N_heights, np.nan, dtype=np.float32)
+    ks_t = np.full(N_heights, np.nan, dtype=np.float32)
+    for k in np.flatnonzero(voxel_mask[tt]):
+        weight1, mean1, mean2, sigma = (params[name][tt, k] for name in
+                                        ("w_gauss_weight1", "w_gauss_mean1", "w_gauss_mean2", "w_gauss_sigma"))
+        if not np.all(np.isfinite([weight1, mean1, mean2, sigma, w_mean[tt, k], flux_target[tt, k]])) or sigma <= 0:
+            # Invalid CLUBB fields: using the large-scale w (NaN if not available)
+            w_t[:, k] = w_mean[tt, k]
+            flag_t[k] = 8
+            continue
+        ql_k = np.nan_to_num(ql_sub[:, tt, k])
+        ql_locs = np.flatnonzero(ql_k > 0)
+        free_locs = np.flatnonzero(~(ql_k > 0))
+        w, info = sampler(ql_k[ql_locs], N_columns, w_mean[tt, k], flux_target[tt, k], mean1, sigma, mean2, sigma,
+                          weight1, tolerance=tolerance, seed=np.random.SeedSequence([root_seed, tt, k]),
+                          **sampler_kws)
+        w_t[ql_locs, k] = w[:len(ql_locs)]  # the sampler returns w in the ql-containing subcolumns first
+        w_t[free_locs, k] = w[len(ql_locs):]
+        flag_t[k] = info["flag"]
+        mean_error_t[k] = info["mean_rel_error"]
+        flux_error_t[k] = info["ql_w_flux_rel_error"]
+        ks_t[k] = calc_scaled_ks_statistic(w, mean1, sigma, mean2, sigma, weight1)
+    return w_t, flag_t, mean_error_t, flux_error_t, ks_t
