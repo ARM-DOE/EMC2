@@ -813,24 +813,6 @@ def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_
     return model
 
 
-# ---------------------------------------------------------------------------
-# RANDOM SEEDING — exposed via the `seed` parameter of the public functions (default 0, i.e., reproducible).
-#
-# seed=None  Each run produces different results (a new random root seed is drawn
-#            in the main process and shared by all the workers).
-#
-# seed=int (non-negative)
-#            Fully reproducible, and identical for parallel=False, True/'dask', and
-#            'processes' (and any `chunk`). The random numbers of each voxel come from
-#            its own generator, np.random.default_rng(SeedSequence([root_seed, stream,
-#            time index, height index])), where `stream` identifies the processing step
-#            (stratiform allocation, convective/stratiform precipitation allocation, q
-#            of each hydrometeor type, w), so different steps and voxels are statistically
-#            independent, and nothing depends on the order of execution or on the global
-#            numpy random state.
-# ---------------------------------------------------------------------------
-
-
 def _randperm(x, size=None, rng=None):
     if size is None:
         size = len(x)
