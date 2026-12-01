@@ -613,7 +613,7 @@ def set_q_n(model, hyd_type, is_conv=True, qc_flag=False, inv_rel_var=None, use_
 
 def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_flux_constraint="auto",
                   method="auto", rank_min_N_subcol=50, tolerance=1e-1, sample_all_voxels=False,
-                  sampler_kws=None, seed=None):
+                  parallel=True, chunk=None, sampler_kws=None, seed=None):
     """
     Sets the vertical velocity (w) in each stratiform subcolumn, in the field `strat_w_subcolumns`.
 
@@ -662,11 +662,20 @@ def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_
     sample_all_voxels: bool
         If False, w is sampled only in the voxels in which there are hydrometeors in at least one subcolumn (other
         voxels are NaN). If True, w is sampled in all voxels (useful for diagnostics; slower).
+    parallel: bool or str
+        If True or 'dask', use Dask bag for parallelism (supports multi-node HPC via a distributed Dask scheduler).
+        If 'processes', use ProcessPoolExecutor (faster on single-node workstations). If False, run serially. The
+        time steps are distributed. Not used for `w_mode="large_scale"`.
+    chunk: int or None
+        When parallel='processes', the chunksize hint for ProcessPoolExecutor.map (how many time steps are batched per
+        worker). None auto-sizes to max(1, t_dim // cpu_count()). Ignored when parallel=True or 'dask'.
     sampler_kws: dict or None
         Additional keyword arguments of the sampler (e.g., `std_num_lim`, `buffer_frac`, `max_iter`, or
         `swap_max_N_subcol` for "rank", and `n_draws_budget` for "retry").
     seed: int or None
-        Random seed for reproducibility. None (default) gives non-reproducible results.
+        Random seed for reproducibility. None (default) gives non-reproducible results. Unlike in the other subcolumn
+        functions, the results for a given integer seed are identical for any `parallel` setting (and `chunk`), since
+        the random numbers of each voxel are derived from the seed, the time index, and the height index only.
 
     Returns
     -------
@@ -744,13 +753,26 @@ def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_
         print(f"Sampling w ({method} method; {ql_w_flux_constraint} flux target) in {int(voxel_mask.sum())} "
               f"of {voxel_mask.size} voxels")
 
-        root_seed = seed if seed is not None else int(np.random.SeedSequence().entropy)
+        root_seed = seed if seed is not None else int(np.random.SeedSequence().entropy)  # the same for all workers
         _set_w_in_time_step = functools.partial(
             _set_sub_col_w_time_step,
             ql_sub=model.ds[q_name].values, voxel_mask=voxel_mask, params=params, w_mean=w_mean,
             flux_target=flux_target, method=method, tolerance=tolerance, root_seed=root_seed,
             sampler_kws=sampler_kws or {})
-        my_tuple = list(map(_set_w_in_time_step, tqdm(range(voxel_mask.shape[0]), desc="w sampling")))
+
+        t_dim = voxel_mask.shape[0]
+        if parallel == 'processes':
+            chunksize = chunk if chunk is not None else max(1, t_dim // (os.cpu_count() or 1))
+            with ProcessPoolExecutor() as pool:
+                my_tuple = list(tqdm(pool.map(_set_w_in_time_step, range(t_dim), chunksize=chunksize),
+                                     total=t_dim, desc="w sampling"))
+        elif parallel:
+            print("w sampling (Dask):")
+            tt_bag = db.from_sequence(range(t_dim))
+            with ProgressBar():
+                my_tuple = tt_bag.map(_set_w_in_time_step).compute()
+        else:
+            my_tuple = list(map(_set_w_in_time_step, tqdm(range(t_dim), desc="w sampling")))
 
         w_sub = np.stack([x[0] for x in my_tuple], axis=1)
         flag = np.stack([x[1] for x in my_tuple], axis=0)
@@ -816,6 +838,10 @@ def set_sub_col_w(model, clubb_kws=None, w_mode="sgs", use_rad_logic=True, ql_w_
 #            Trade-off: the RNG restarts each timestep, introducing a weak
 #            structured correlation across timesteps
 #            (worth noting for ensemble studies).
+#
+# `set_sub_col_w` does not follow these modes: the random numbers of each voxel are derived from the seed, the time
+# index, and the height index (numpy SeedSequence), so the results for an integer seed are identical for
+# parallel=False, True/'dask', and 'processes'.
 # ---------------------------------------------------------------------------
 
 

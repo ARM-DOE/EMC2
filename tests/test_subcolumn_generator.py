@@ -205,7 +205,8 @@ def _hydrometeor_mask(my_model):
 def test_set_sub_col_w_sgs():
     my_model = _model_for_w_sampling()
     q_before = my_model.ds["strat_q_subcolumns_cl"].values.copy()
-    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, method="rank", seed=1)
+    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, method="rank", seed=1,
+                                                      parallel=False)
     ds = my_model.ds
     w = ds["strat_w_subcolumns"]
     assert w.dims == ds["strat_q_subcolumns_cl"].dims and w.dtype == np.float32
@@ -232,7 +233,7 @@ def test_set_sub_col_w_sgs():
 
 def test_set_sub_col_w_reproducible_with_seed():
     my_model = _model_for_w_sampling(N_columns=16)
-    kws = dict(clubb_kws=CLUBB_KWS, method="retry")
+    kws = dict(clubb_kws=CLUBB_KWS, method="retry", parallel=False)
     w1 = emc2.simulator.subcolumn.set_sub_col_w(my_model, seed=3, **kws).ds["strat_w_subcolumns"].values.copy()
     w2 = emc2.simulator.subcolumn.set_sub_col_w(my_model, seed=3, **kws).ds["strat_w_subcolumns"].values.copy()
     w3 = emc2.simulator.subcolumn.set_sub_col_w(my_model, seed=4, **kws).ds["strat_w_subcolumns"].values.copy()
@@ -242,10 +243,11 @@ def test_set_sub_col_w_reproducible_with_seed():
 
 def test_set_sub_col_w_method_auto_and_sample_all_voxels():
     my_model = _model_for_w_sampling(N_columns=16)
-    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, rank_min_N_subcol=50, seed=0)
+    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, rank_min_N_subcol=50, seed=0,
+                                                      parallel=False)
     assert my_model.ds["strat_w_subcolumns"].attrs["w sampling method"] == "retry"  # 16 < 50 subcolumns
     my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, rank_min_N_subcol=10, seed=0,
-                                                      sample_all_voxels=True)
+                                                      sample_all_voxels=True, parallel=False)
     attrs = my_model.ds["strat_w_subcolumns"].attrs
     assert attrs["w sampling method"] == "rank" and attrs["sample_all_voxels"] == 1
     assert np.isfinite(my_model.ds["strat_w_subcolumns"].values).all()
@@ -256,7 +258,8 @@ def test_set_sub_col_w_clubb_flux_constraint_with_variable_ql():
     my_model = _model_for_w_sampling(N_columns=200, use_rad_logic=False, qc_flag=True)
     ql = my_model.ds["strat_q_subcolumns_cl"].values
     assert ql.std(axis=0).max() > 0  # ql varies among the subcolumns (gamma distributed)
-    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, use_rad_logic=False, seed=2)
+    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, use_rad_logic=False, seed=2,
+                                                      parallel=False)
     ds = my_model.ds
     assert ds["strat_w_subcolumns"].attrs["ql_w_flux_constraint"] == "clubb"
     assert np.allclose(ds["w_ql_flux"].values, 0.02)  # the CLUBB flux field was calculated
@@ -288,7 +291,7 @@ def test_set_sub_col_w_zero_flux_target_means_the_mean_of_w_in_the_ql_subcolumns
     my_model = _model_for_w_sampling(N_columns=N_columns, use_rad_logic=True, cl_fraction=0.5, w_mean=w_mean)
     ql = my_model.ds["strat_q_subcolumns_cl"].values
     my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, use_rad_logic=True,
-                                                      tolerance=tolerance, seed=1)
+                                                      tolerance=tolerance, seed=1, parallel=False)
     assert my_model.ds["strat_w_subcolumns"].attrs["ql_w_flux_constraint"] == "zero"
     w = my_model.ds["strat_w_subcolumns"].values.astype(float)
     flag = my_model.ds["strat_w_flag"].values
@@ -308,6 +311,46 @@ def test_set_sub_col_w_zero_flux_target_means_the_mean_of_w_in_the_ql_subcolumns
             assert w[has_ql[:, t, k], t, k].mean() == pytest.approx(w_mean, abs=0.07)  # equals the large-scale w
     assert len(closed) > 0.8 * len(voxels)
     assert np.mean(np.abs(closed)) < 0.05 * w_std * 2  # and typically much closer than the limit
+
+
+W_OUTPUTS = ("strat_w_subcolumns", "strat_w_flag", "strat_w_mean_rel_error", "strat_w_ql_w_flux_rel_error",
+             "strat_w_ks")
+
+
+def _multi_time_model_for_w_sampling(n_time=3, N_columns=16):
+    """The w sampling test model repeated in time, with a different large-scale w at each time."""
+    my_model = _model_for_w_sampling(N_columns=N_columns)
+    my_model.ds = xr.concat([my_model.ds] * n_time, dim="time", data_vars="minimal", coords="minimal",
+                            compat="override")
+    my_model.ds["WLARGE"].values[:] = np.array([0.1, -0.2, 0.3, 0.0, 0.2][:n_time])[:, None]
+    return my_model
+
+
+@pytest.mark.parametrize("method", ["rank", "retry"])
+def test_set_sub_col_w_parallel_modes_are_equivalent(method):
+    my_model = _multi_time_model_for_w_sampling()
+    assert my_model.ds["z"].shape[0] == 3
+    kws = dict(clubb_kws=CLUBB_KWS, method=method, seed=7, rank_min_N_subcol=10)
+    results = {}
+    for label, par_kws in ("serial", dict(parallel=False)), ("dask", dict(parallel=True)), \
+            ("processes", dict(parallel="processes")), ("processes_chunk", dict(parallel="processes", chunk=2)):
+        out = emc2.simulator.subcolumn.set_sub_col_w(my_model, **kws, **par_kws).ds
+        results[label] = {name: out[name].values.copy() for name in W_OUTPUTS}
+    assert np.isfinite(results["serial"]["strat_w_subcolumns"]).any()
+    # the time steps differ from each other, so a mix-up of the time steps would show
+    w = results["serial"]["strat_w_subcolumns"]
+    assert not np.allclose(np.nanmean(w[:, 0]), np.nanmean(w[:, 1]), atol=0.05)
+    for label in ("dask", "processes", "processes_chunk"):
+        for name in W_OUTPUTS:
+            np.testing.assert_array_equal(results[label][name], results["serial"][name], err_msg=label + " " + name)
+
+
+def test_set_sub_col_w_parallel_modes_without_seed():
+    my_model = _multi_time_model_for_w_sampling(n_time=2, N_columns=8)
+    for par_kws in dict(parallel=False), dict(parallel=True), dict(parallel="processes"):
+        out = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, **par_kws).ds
+        assert (out["strat_w_flag"].values >= 0).any()
+        assert np.isfinite(out["strat_w_subcolumns"].values).any()
 
 
 def test_set_sub_col_w_large_scale_mode():
@@ -342,7 +385,8 @@ def test_set_sub_col_w_invalid_input_and_invalid_clubb_fields():
         emc2.simulator.subcolumn.set_sub_col_w(empty, clubb_kws=CLUBB_KWS)  # no subcolumn q yet
     # a NaN CLUBB variance: the large-scale w is used and the voxel is flagged
     my_model.ds["WP2"].values[:, 500] = np.nan  # the interface between levels 499 and 500 -> levels 499 and 500
-    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, seed=0, sample_all_voxels=True)
+    my_model = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, seed=0, sample_all_voxels=True,
+                                                      parallel=False)
     flag = my_model.ds["strat_w_flag"].values
     assert np.all(flag[:, 499:501] == 8)
     np.testing.assert_allclose(my_model.ds["strat_w_subcolumns"].values[:, :, 499:501], 0.1, rtol=1e-6)

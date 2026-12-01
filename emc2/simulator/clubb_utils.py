@@ -696,9 +696,7 @@ def generate_ranked_w(ql, N_subcol, target_mean_w, target_ql_w_flux, mean1=0, st
        and a correlation of rho with X (a 2x2 Cholesky factor; the basis of Gaussian-copula sampling). Assigning the
        sorted values in the order of Z is similar in spirit to the rank-reordering of Iman and Conover (1982,
        https://doi.org/10.1080/03610918208812265). The correlation between the assigned w and ql is not rho, but a
-       monotonic function of it that depends on the shapes of the two distributions, hence the bisection. This
-       specific scheme is a design choice of this module (it was not taken from a reference), and any monotonic
-       interpolation between a random and a sorted ordering would do.
+       monotonic function of it that depends on the shapes of the two distributions, hence the bisection.
     3. If `N_subcol` is at most `swap_max_N_subcol`, and the flux is still not within tolerance, pairs of w values
        are swapped (each time using the swap that reduces the flux error the most). This is needed for small
        `N_subcol`, in which the flux changes in coarse steps with rho.
@@ -732,9 +730,7 @@ def generate_ranked_w(ql, N_subcol, target_mean_w, target_ql_w_flux, mean1=0, st
         The swap refinement is applied only if `N_subcol` is at most this number (the refinement uses an array
         of size N_ql_subcol x N_subcol). Setting to 0 turns the refinement off.
     max_swaps: int
-        Maximum number of swaps in the swap refinement. This is a safety cap: the refinement stops earlier when the
-        flux is within tolerance or no swap improves it, which takes about 0-2 swaps on average for E3SMv3 output (10,
-        30, 50, and 100 gave the same closure in tests, so 25 is well above what is needed).
+        Maximum number of swaps in the swap refinement.
     seed: int, numpy.random.Generator, or None
         Random seed for reproducibility, or a `Generator` that is used (and advanced) directly.
 
