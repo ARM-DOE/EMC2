@@ -1,16 +1,31 @@
 import numpy as np
 from .subcolumn import set_convective_sub_col_frac, set_precip_sub_col_frac
-from .subcolumn import set_stratiform_sub_col_frac, set_q_n
+from .subcolumn import set_stratiform_sub_col_frac, set_q_n, set_sub_col_w
 from .lidar_moments import calc_lidar_moments, calc_LDR_and_ext, calc_total_alpha_beta
 from .radar_moments import calc_radar_moments, calc_total_reflectivity
 from .attenuation import calc_radar_Ze_min
 from .classification import lidar_classify_phase, lidar_emulate_cosp_phase, radar_classify_phase
 
+_W_FIELDS = ("strat_w_subcolumns", "strat_w_flag", "strat_w_mean_rel_error", "strat_w_ql_w_flux_rel_error",
+             "strat_w_ks")
+
+
+def _can_sample_w(model, use_rad_logic):
+    """True if the model has subcolumns and the CLUBB fields that `set_sub_col_w` requires (sgs mode)."""
+    clubb_kws = getattr(model, "clubb_kws", None)
+    if not clubb_kws or model.num_subcolumns < 2:
+        return False
+    keys = ["w_var_name", "w_third_name", "w_mean_name"]
+    if not use_rad_logic:  # the liquid water flux target of CLUBB is used
+        keys.append("w_ql_flux_name")
+    names = [clubb_kws.get(key) for key in keys]
+    return all(name is not None and name in model.ds.variables.keys() for name in names)
+
 
 def make_simulated_data(model, instrument, N_columns, do_classify=False, unstack_dims=False,
                         skip_subcol_gen=False, finalize_fields=False, calc_spectral_width=True,
                         single_pass_spectral_width=True, subcol_gen_only=False, seed=0,
-                        **kwargs):
+                        sample_w="auto", w_kws=None, **kwargs):
     """
     This procedure will make all of the subcolumns and simulated data for each model column.
 
@@ -58,6 +73,21 @@ def make_simulated_data(model, instrument, N_columns, do_classify=False, unstack
         the same results in every run; None gives non-reproducible results. For an integer seed, the results are identical for any `parallel`
         setting, since the random numbers of each voxel are derived from the seed, the time index, and the
         height index only. See the seeding note in subcolumn.py for full details.
+    sample_w: bool or str
+        Sampling the vertical velocity, w, in the stratiform subcolumns (`strat_w_subcolumns`; CLUBB sub-grid-scale
+        variability, see :func:`emc2.simulator.subcolumn.set_sub_col_w`), which is then added to the Doppler velocity
+        (see the `add_w` input of :func:`emc2.simulator.calc_radar_moments`). "auto" (default) - sampling if the
+        model has the CLUBB fields (the `clubb_kws` model attribute, e.g., E3SM output that includes them) and
+        more than one subcolumn, regardless of the instrument and of the moment calculations (e.g., for evaluating the
+        SGS w assumptions with `subcol_gen_only=True`). The w is added to the Doppler velocity only where that velocity
+        is calculated (a radar with `use_rad_logic=False`). Note that `use_rad_logic` sets the liquid water flux
+        target of the sampling (see `set_sub_col_w`) and should be the same as used for the subcolumn q.
+        True - always sampling (if the CLUBB fields are available). False - not sampling.
+        The existing w is kept if `skip_subcol_gen` is True; otherwise, it is replaced or removed since the subcolumns
+        are regenerated.
+    w_kws: dict or None
+        Additional keyword arguments of :func:`emc2.simulator.subcolumn.set_sub_col_w` (e.g., `method`, `w_mode`,
+        `tolerance`).
     Additional keyword arguments are passed into :func:`emc2.simulator.calc_lidar_moments` or
     :func:`emc2.simulator.calc_radar_moments`
 
@@ -145,6 +175,24 @@ def make_simulated_data(model, instrument, N_columns, do_classify=False, unstack
                     model, hyd_type, is_conv=is_conv,
                     qc_flag=qc_flag, use_rad_logic=use_rad_logic, parallel=parallel, chunk=chunk,
                     seed=seed)
+
+    # Vertical velocity in subcolumns (CLUBB SGS w)
+    if skip_subcol_gen:
+        stale_w = []
+    else:
+        stale_w = [name for name in _W_FIELDS if name in model.ds.variables.keys()]  # the subcolumns were generated
+    if sample_w == "auto":
+        do_sample_w = _can_sample_w(model, use_rad_logic)
+    else:
+        do_sample_w = bool(sample_w)
+    if do_sample_w:
+        if stale_w or "strat_w_subcolumns" not in model.ds.variables.keys():
+            print("## Sampling w in the subcolumns...")
+            model = set_sub_col_w(model, use_rad_logic=use_rad_logic, parallel=parallel, chunk=chunk, seed=seed,
+                                  **(w_kws or {}))
+    elif stale_w:
+        model.ds = model.ds.drop_vars(stale_w)
+        model.ds.attrs.pop("subcolumn_w_mode", None)
 
     # Skip moment calculations and return only subcolumn-distributed q and N, else continue to simulator
     if subcol_gen_only:
