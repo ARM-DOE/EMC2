@@ -69,6 +69,9 @@ class Model():
        A string containing the name of the pressure field (in mbar) in the model.
     z_field: str
        A string containing the name of the height field (in m) in the model.
+    w_field: str
+       A string containing the name of the large-scale vertical velocity field (in m s-1, positive upward) in
+       the model.
     conv_frac_names: dict
        A dictionary containing the names of the convective fraction corresponding to each
        hydrometeor class in the model.
@@ -157,6 +160,7 @@ class Model():
         self.q_field = ""
         self.p_field = ""
         self.z_field = ""
+        self.w_field = ""
         self.qp_field = {}
         self.conv_frac_names = {}
         self.strat_frac_names = {}
@@ -924,6 +928,7 @@ class E3SMv1(Model):
         self.N_field = {'cl': 'NUMLIQ', 'ci': 'NUMICE', 'pl': 'NUMRAI', 'pi': 'NUMSNO'}
         self.p_field = "p_3d"
         self.z_field = "Z3"
+        self.w_field = "WLARGE"  # large-scale w [m s-1]
         self.T_field = "T"
         self.height_dim = "lev"
         self.interface_dim = "ilev"
