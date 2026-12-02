@@ -2,15 +2,8 @@ import emc2
 import numpy as np
 
 
-def test_get_SR():
-    KAZR = emc2.core.instruments.KAZR('nsa')
-    HSRL = emc2.core.instruments.HSRL()
-    my_e3sm = emc2.core.model.E3SMv1(emc2.test_files.TEST_E3SM_FILE, all_appended_in_lat=True, appended_str=True)
-    N_sub = 20
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, HSRL, N_sub, do_classify=False, 
-                                                      convert_zeros_to_nan=True, skip_subcol_gen=False)
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, KAZR, N_sub,do_classify=False, convert_zeros_to_nan=True,
-                                                      unstack_dims=True, finalize_fields=True,use_rad_logic=True)
+def test_get_SR(simulated_e3sm):
+    my_e3sm = simulated_e3sm
     atb_total_4D, atb_mol_4D, z_full_km_3D, z_half_km_3D, Ze_att_total_4D =\
     emc2.statistics_LLNL.statistical_aggregation.get_radar_lidar_signals(
         my_e3sm)
@@ -68,17 +61,8 @@ def test_get_SR():
     # CFAD frequency cannot be greater than 1
     assert np.all(cfadSR_cal_alltime[np.isfinite(cfadSR_cal_alltime)] <= 1)
 
-def test_get_CF():
-    KAZR = emc2.core.instruments.KAZR('nsa')
-    HSRL = emc2.core.instruments.HSRL()
-    my_e3sm = emc2.core.model.E3SMv1(emc2.test_files.TEST_E3SM_FILE, all_appended_in_lat=True, appended_str=True)
-    N_sub = 20
-    my_e3sm = emc2.simulator.main.make_simulated_data(
-        my_e3sm, HSRL, N_sub, do_classify=False, 
-        convert_zeros_to_nan=True, skip_subcol_gen=False)
-    my_e3sm = emc2.simulator.main.make_simulated_data(
-        my_e3sm, KAZR, N_sub, do_classify=False, convert_zeros_to_nan=True,
-        unstack_dims=True, finalize_fields=True, use_rad_logic=True)
+def test_get_CF(simulated_e3sm):
+    my_e3sm = simulated_e3sm
     
     atb_total_4D, atb_mol_4D, z_full_km_3D, z_half_km_3D, Ze_att_total_4D =\
     emc2.statistics_LLNL.statistical_aggregation.get_radar_lidar_signals(

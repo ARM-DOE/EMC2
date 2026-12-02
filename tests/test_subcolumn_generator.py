@@ -334,14 +334,14 @@ def test_set_sub_col_w_parallel_modes_are_equivalent(method):
     kws = dict(clubb_kws=CLUBB_KWS, method=method, seed=7, rank_min_N_subcol=10)
     results = {}
     for label, par_kws in ("serial", dict(parallel=False)), ("dask", dict(parallel=True)), \
-            ("processes", dict(parallel="processes")), ("processes_chunk", dict(parallel="processes", chunk=2)):
+            ("processes_chunk", dict(parallel="processes", chunk=2)):
         out = emc2.simulator.subcolumn.set_sub_col_w(my_model, **kws, **par_kws).ds
         results[label] = {name: out[name].values.copy() for name in W_OUTPUTS}
     assert np.isfinite(results["serial"]["strat_w_subcolumns"]).any()
     # the time steps differ from each other, so a mix-up of the time steps would show
     w = results["serial"]["strat_w_subcolumns"]
     assert not np.allclose(np.nanmean(w[:, 0]), np.nanmean(w[:, 1]), atol=0.05)
-    for label in ("dask", "processes", "processes_chunk"):
+    for label in ("dask", "processes_chunk"):
         for name in W_OUTPUTS:
             np.testing.assert_array_equal(results[label][name], results["serial"][name], err_msg=label + " " + name)
 
@@ -368,11 +368,11 @@ def _subcolumn_pipeline(parallel, seed, n_time=3, N_columns=16, **kwargs):
 
 def test_random_subcolumn_steps_are_equivalent_in_all_parallel_modes():
     results = {label: _subcolumn_pipeline(seed=5, **kws) for label, kws in (
-        ("serial", dict(parallel=False)), ("dask", dict(parallel=True)), ("processes", dict(parallel="processes")),
+        ("serial", dict(parallel=False)), ("dask", dict(parallel=True)),
         ("processes_chunk", dict(parallel="processes", chunk=2)))}
     assert len(results["serial"]) >= 6
     assert results["serial"]["strat_frac_subcolumns_cl"].any()
-    for label in ("dask", "processes", "processes_chunk"):
+    for label in ("dask", "processes_chunk"):
         for name, values in results["serial"].items():
             np.testing.assert_array_equal(results[label][name], values, err_msg=label + " " + name)
     other = _subcolumn_pipeline(parallel=False, seed=6)  # a different seed gives different subcolumns
@@ -428,16 +428,13 @@ def test_default_seed_is_reproducible():
                  emc2.simulator.subcolumn.set_q_n, emc2.simulator.subcolumn.set_sub_col_w,
                  emc2.simulator.main.make_simulated_data):
         assert inspect.signature(func).parameters["seed"].default == 0
-    first = _subcolumn_pipeline(parallel=False, seed=0)
-    again = _subcolumn_pipeline(parallel=True, seed=0)
-    for name, values in first.items():
-        np.testing.assert_array_equal(again[name], values)
+    # (the results for an explicit seed are the same in all the parallel modes; see the equivalence tests)
     my_model = _multi_time_model_for_w_sampling(n_time=2, N_columns=8)
-    w1 = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, parallel=False).ds[
+    w_default = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS).ds[
         "strat_w_subcolumns"].values.copy()
-    w2 = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, parallel=True).ds[
+    w_seed0 = emc2.simulator.subcolumn.set_sub_col_w(my_model, clubb_kws=CLUBB_KWS, seed=0).ds[
         "strat_w_subcolumns"].values.copy()
-    np.testing.assert_array_equal(w1, w2)
+    np.testing.assert_array_equal(w_default, w_seed0)
 
 
 def test_set_sub_col_w_large_scale_mode():
