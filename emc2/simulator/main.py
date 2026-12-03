@@ -78,8 +78,7 @@ def make_simulated_data(model, instrument, N_columns, do_classify=False, unstack
         variability, see :func:`emc2.simulator.subcolumn.set_sub_col_w`), which is then added to the Doppler velocity
         (see the `add_w` input of :func:`emc2.simulator.calc_radar_moments`). "auto" (default) - sampling if the
         model has the CLUBB fields (the `clubb_kws` model attribute, e.g., E3SM output that includes them) and
-        more than one subcolumn, regardless of the instrument and of the moment calculations (e.g., for evaluating the
-        SGS w assumptions with `subcol_gen_only=True`). The w is added to the Doppler velocity only where that velocity
+        more than one subcolumn. The w is added to the Doppler velocity only where that velocity
         is calculated (a radar with `use_rad_logic=False`). Note that `use_rad_logic` sets the liquid water flux
         target of the sampling (see `set_sub_col_w`) and should be the same as used for the subcolumn q.
         True - always sampling (if the CLUBB fields are available). False - not sampling.
