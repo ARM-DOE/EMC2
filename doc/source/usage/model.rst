@@ -63,6 +63,18 @@ What if your model does not produce output for all 4 species, as is common
 in many GCMs? Simply place in zero arrays that are the same shape as your
 model fields!
 
+Optionally, a model can also provide information on its sub-grid-scale (SGS) variability::
+
+$   # Large-scale vertical velocity (m/s; used for the Doppler velocity)
+$   self.w_field = "WLARGE"
+$   # Name of the cloud water relative variance field and its convention: True if the field is the inverse
+$   # relative variance, i.e., the gamma shape parameter (e.g., RELVAR in E3SM), False if it is the relative variance
+$   self.strat_relvar_name = "RELVAR"
+$   self.strat_relvar_is_inverse = True
+$   # Names of the CLUBB fields for sampling w in the subcolumns (see emc2.simulator.clubb_utils)
+$   self.clubb_kws = {"w_var_name": "WP2_CLUBB", "w_third_name": "WP3_CLUBB", "w_mean_name": "WLARGE",
+$                     "interface_dim": "ilev", "w_ql_flux_name": "WPRCP_CLUBB", "w_ql_flux_conversion": 1. / 2.501e6}
+
 Finally, we need to load in the model dataset. In order to do this, the model
 must be loaded into a format that is compatible with **xarray**. If you are loading
 a netCDF file, this is quite easy to do as **xarray** has native support for

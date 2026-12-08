@@ -25,6 +25,7 @@ simulator in EMC^2.
     radar_moments.calc_radar_bulk
     radar_moments.calc_radar_micro
     radar_moments.calc_radar_moments
+    radar_moments.add_w_to_Vd
     lidar_moments.calc_total_alpha_beta
     lidar_moments.calc_LDR_and_ext
     lidar_moments.accumulate_OD
@@ -37,10 +38,20 @@ simulator in EMC^2.
     subcolumn.set_stratiform_sub_col_frac
     subcolumn.set_precip_sub_col_frac
     subcolumn.set_q_n
+    subcolumn.set_sub_col_w
+    clubb_utils.calc_double_gaussian_params
+    clubb_utils.calc_double_gaussian_params_from_moments
+    clubb_utils.calc_ql_w_flux
+    clubb_utils.generate_double_normal_samples
+    clubb_utils.generate_constrained_w
+    clubb_utils.generate_ranked_w
+    clubb_utils.calc_scaled_ks_statistic
+    clubb_utils.set_min_max_outlier
 """
 
 from . import attenuation
 from . import classification
+from . import clubb_utils
 from . import radar_moments
 from . import lidar_moments
 from . import psd

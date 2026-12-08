@@ -69,6 +69,9 @@ class Model():
        A string containing the name of the pressure field (in mbar) in the model.
     z_field: str
        A string containing the name of the height field (in m) in the model.
+    w_field: str
+       A string containing the name of the large-scale vertical velocity field (in m s-1, positive upward) in
+       the model.
     conv_frac_names: dict
        A dictionary containing the names of the convective fraction corresponding to each
        hydrometeor class in the model.
@@ -93,6 +96,10 @@ class Model():
         which serves as the shape parameter of the SGS q_c; hence, higher relative variance --> higher
         SGS q_c variance.
         Using default value (1) if None.
+    strat_relvar_is_inverse: bool
+        If True, the `strat_relvar_name` field is already the inverse relative variance, i.e., the gamma
+        shape parameter of the SGS q_c PDF (mean^2 / variance; e.g., RELVAR in E3SM), and is used as is.
+        If False (default), the field is the relative variance (variance / mean^2), and its inverse is the shape.
     asp_ratio_func: dict
        A dictionary that returns hydrometeor aspect ratios as a function of maximum dimension in mm.
     Vd_rhoa_scaling_ref: dict
@@ -109,6 +116,9 @@ class Model():
        The name of the time dimension in the model.
     height_dim: str
        The name of the height dimension in the model.
+    interface_dim: str or None
+       The name of the height-interface dimension (for models that output some fields on layer
+       interfaces. None if the model has no such dimension.
     lat_dim: str
         Name of the latitude dimension in the model (relevant for regional output)
     lon_dim: str
@@ -150,6 +160,7 @@ class Model():
         self.q_field = ""
         self.p_field = ""
         self.z_field = ""
+        self.w_field = ""
         self.qp_field = {}
         self.conv_frac_names = {}
         self.strat_frac_names = {}
@@ -159,12 +170,14 @@ class Model():
         self.conv_re_fields = {}
         self.strat_re_fields = {}
         self.strat_relvar_name = None
+        self.strat_relvar_is_inverse = False
         self.mu_field = None
         self.lambda_field = None
         self.hyd_types = []
         self.ds = None
         self.time_dim = "time"
         self.height_dim = "height"
+        self.interface_dim = None
         self.lat_dim = "lat"
         self.lon_dim = "lon"
         self.mcphys_scheme = None
@@ -282,6 +295,28 @@ class Model():
             except TypeError:
                 continue
             self.ds[variable].attrs = attrs
+
+    def _flip_vertical_dims(self, dims):
+        """
+        Reverses the order of the dataset along the given vertical dimension(s), i.e., the dimension coordinate
+        (if it exists) and all data variables that have the dimension. Dimensions that are None or are not in
+        the dataset are skipped.
+
+        Parameters
+        ----------
+        dims: list of str or None
+            Names of the dimensions to flip (e.g., the height dimension and the height-interface dimension, so
+            fields defined on layer interfaces keep the same vertical order as fields on layer centers).
+        """
+        for dim in dims:
+            if dim is None or dim not in self.ds.dims:
+                continue
+            if dim in self.ds.coords:
+                self.ds = self.ds.assign_coords({dim: np.flip(self.ds[dim].values)})
+            for key in self.ds.keys():
+                if dim in self.ds[key].dims:
+                    rel_dim = self.ds[key].dims.index(dim)
+                    self.ds[key].values = np.flip(self.ds[key].values, axis=rel_dim)
 
     def _calc_air_density(self):
         """
@@ -827,6 +862,36 @@ class E3SMv1(Model):
         mcphys_scheme: str
             Name of the microphysics scheme used by the model. Current options are:
 
+        Attributes
+        ----------
+        In addition to the attributes of :func:`emc2.core.Model`, this model family (E3SMv1, E3SMv3, and CESM2,
+        which inherit from E3SMv1) hosts the following attributes.
+
+        interface_dim: str
+            Set to "ilev", the height-interface dimension on which dynamics fields (e.g., CLUBB moments) are output.
+        p3_kws: dict
+            Only defined if `mcphys_scheme` is "P3". Names of the P3-specific fields and settings. Keys:
+
+            - 'q_rim_name': rime mass mixing ratio field in the model output [kg kg-1].
+            - 'rim_vol_name': rime volume field in the model output [m3 kg-1].
+            - 'in_cld_Ni_name': in-cloud ice number concentration field (derived on load) [m-3].
+            - 'N0_ice_name': normalized ice PSD intercept parameter field (derived from the
+              P3 LUT, see :func:`emc2.core.model.E3SMv3`).
+            - 'use_hybrid_scat': (set in :func:`emc2.core.model.E3SMv3`) `use_hybrid_scat` input, which
+              determines the approach for the ice scattering properties.
+        clubb_kws: dict
+            Names of the CLUBB fields (SGS vertical velocity focus) in the model output
+            (see `emc2.simulator.clubb_utils`). Keys:
+
+            - 'w_var_name': <w'^2> field name (on height interfaces) [m2 s-2].
+            - 'w_third_name': <w'^3> field name (on height interfaces) [m3 s-3].
+            - 'w_mean_name': mean (large-scale) w field name (on height levels) [m s-1].
+            - 'interface_dim': height-interface dimension of the fields above.
+            - 'w_ql_flux_name': the turbulent flux of cloud liquid water, <w'ql'> (the covariance between w and
+              the cloud liquid water mixing ratio; on height interfaces), in the units of the model output.
+            - 'w_ql_flux_conversion': factor that converts the 'w_ql_flux_name' field to <w'ql'>
+              [m s-1 kg kg-1].
+
         """
         super().__init__()
         self.Rho_hyd = {'cl': 1000. * ureg.kg / (ureg.m**3), 'ci': 500. * ureg.kg / (ureg.m**3),
@@ -863,8 +928,10 @@ class E3SMv1(Model):
         self.N_field = {'cl': 'NUMLIQ', 'ci': 'NUMICE', 'pl': 'NUMRAI', 'pi': 'NUMSNO'}
         self.p_field = "p_3d"
         self.z_field = "Z3"
+        self.w_field = "WLARGE"  # large-scale w [m s-1]
         self.T_field = "T"
         self.height_dim = "lev"
+        self.interface_dim = "ilev"
         self.time_dim = time_dim
         self.conv_frac_names = {'cl': 'zeros_cf', 'ci': 'zeros_cf', 'pl': 'zeros_cf', 'pi': 'zeros_cf'}
         self.strat_frac_names = {'cl': 'FREQL', 'ci': 'FREQI', 'pl': 'FREQR', 'pi': 'FREQS'}
@@ -875,6 +942,7 @@ class E3SMv1(Model):
         self.conv_re_fields = {'cl': 'zeros_cf', 'ci': 'zeros_cf', 'pi': 'zeros_cf', 'pl': 'zeros_cf'}
         self.strat_re_fields = {'cl': 'AREL', 'ci': 'AREI', 'pi': 'ADSNOW', 'pl': 'ADRAIN'}
         self.strat_relvar_name = "RELVAR"
+        self.strat_relvar_is_inverse = True  # E3SM's RELVAR is the gamma shape parameter (mean^2 / variance)
         self.q_names_convective = {'cl': 'zeros_cf', 'ci': 'zeros_cf', 'pl': 'zeros_cf', 'pi': 'zeros_cf'}
         self.q_names_stratiform = {'cl': 'CLDLIQ', 'ci': 'CLDICE', 'pl': 'RAINQM', 'pi': 'SNOWQM'}
         self.mu_field = {'cl': 'mu_cloud', 'ci': None, 'pl': None, 'pi': None}
@@ -899,6 +967,17 @@ class E3SMv1(Model):
         self.rad_scheme_family = "CESM"  # E3SMv1 uses the same bulk LUTs as CESM (CAM 5.0)
 
         self.process_conv = False
+
+        # CLUBB SGS w fields (also applicable to CESM output). WPRCP_CLUBB is <w'rc'> multiplied by the latent heat of
+        # vaporization (it is output in W m-2 by E3SM's clubb_intr.F90), hence the conversion factor of 1 / L_v.
+        self.clubb_kws = {
+            "w_var_name": "WP2_CLUBB",  # <w'^2> [m2 s-2] (interfaces)
+            "w_third_name": "WP3_CLUBB",  # <w'^3> [m3 s-3] (interfaces)
+            "w_mean_name": "WLARGE",  # large-scale w [m s-1] (levels)
+            "interface_dim": self.interface_dim,
+            "w_ql_flux_name": "WPRCP_CLUBB",  # L_v * <w'rc'> [W m-2] (interfaces)
+            "w_ql_flux_conversion": 1. / 2.501e6,  # 1 / L_v (J kg-1) --> <w'rc'> [m s-1 kg kg-1]
+            }
 
         # Set essential P3 attributes (if relevant)
         if (self.mcphys_scheme == "P3"):
@@ -941,12 +1020,9 @@ class E3SMv1(Model):
                 else:
                     raise RuntimeError("input time range is not in the required datetime64 data type")
 
-            # Flip height coordinates in data arrays (to descending pressure levels / ascending height)
-            self.ds = self.ds.assign_coords({self.height_dim: np.flip(self.ds[self.height_dim].values)})
-            for key in self.ds.keys():
-                if self.height_dim in self.ds[key].dims:
-                    rel_dim = np.argwhere([self.height_dim == x for x in self.ds[key].dims]).item()
-                    self.ds[key].values = np.flip(self.ds[key].values, axis=rel_dim)
+            # Flip height coordinates in data arrays (to descending pressure levels / ascending height); fields
+            # on layer interfaces (e.g., CLUBB moments) are flipped as well to stay consistent with layer centers
+            self._flip_vertical_dims([self.height_dim, self.interface_dim])
 
             # stack dimensions in the case of a regional output or squeeze lat/lon dims if exist and len==1
             super().check_and_stack_time_lat_lon(file_path=file_path, order_dim=False)
@@ -1606,497 +1682,6 @@ class DHARMA(Model):
         self.model_name = "DHARMA"
 
 
-class TestModel(Model):
-    """
-    This is a test Model structure used only for unit testing. It is not recommended for end users.
-    """
-    def __init__(self):
-        q = np.linspace(0, 1, 1000) * ureg.gram / ureg.kilogram
-        N = 100 * np.ones_like(q) / (ureg.centimeter ** 3)
-        heights = np.linspace(0, 11000., 1000) * ureg.meter
-        temp = 15.04 * ureg.kelvin - quantity(0.00649, 'kelvin/meter') * heights + 273.15 * ureg.kelvin
-        temp_c = temp.to('degC')
-        temp_k = temp
-        p = 1012.9 * ureg.hPa * (temp / (288.08 * ureg.kelvin)) ** 5.256
-        es = 0.6112 * ureg.hPa * np.exp(17.67 * temp_c.magnitude / (temp_c.magnitude + 243.5))
-        qv = 0.622 * es * 1e3 / (p * 1e2 - es * 1e3)
-        times = xr.DataArray(np.array([0]), dims=('time'))
-        times.attrs["units"] = "seconds"
-        heights = xr.DataArray(heights.magnitude[np.newaxis, :], dims=('time', 'height'))
-        heights.attrs['units'] = "meter"
-        heights.attrs["long_name"] = "Height above MSL"
-
-        p_units = p.units
-        p = xr.DataArray(p.magnitude[np.newaxis, :], dims=('time', 'height'))
-        p.attrs["long_name"] = "Air pressure"
-        p.attrs["units"] = '%s' % p_units
-
-        qv_units = qv.units
-        qv = xr.DataArray(qv.magnitude[np.newaxis, :], dims=('time', 'height'))
-        qv.attrs["long_name"] = "Water vapor mixing ratio"
-        qv.attrs["units"] = '%s' % qv_units
-
-        t_units = temp_k.units
-        temp = xr.DataArray(temp_k.magnitude[np.newaxis, :], dims=('time', 'height'))
-        temp.attrs["long_name"] = "Air temperature"
-        temp.attrs["units"] = '%s' % t_units
-
-        q = xr.DataArray(q.magnitude[np.newaxis, :], dims=('time', 'height'))
-        q.attrs["long_name"] = "Liquid cloud water mixing ratio"
-        q.attrs["units"] = '%s' % qv_units
-
-        N = xr.DataArray(N.magnitude[np.newaxis, :], dims=('time', 'height'))
-        N.attrs["long_name"] = "Cloud particle number concentration"
-        N.attrs["units"] = '%s' % qv_units
-
-        my_ds = xr.Dataset({'p_3d': p, 'q': qv, 't': temp, 'z': heights,
-                            'qcl': q, 'ncl': N, 'qpl': q, 'qci': q, 'qpi': q,
-                            'time': times})
-        super().__init__()
-        self.Rho_hyd = {'cl': 1000. * ureg.kg / (ureg.m ** 3), 'ci': 500. * ureg.kg / (ureg.m ** 3),
-                        'pl': 1000. * ureg.kg / (ureg.m ** 3), 'pi': 250. * ureg.kg / (ureg.m ** 3)}
-        self.fluffy = {'ci': 0.5 * ureg.dimensionless, 'pi': 0.5 * ureg.dimensionless}
-        self.lidar_ratio = {'cl': 18. * ureg.dimensionless,
-                            'ci': 24. * ureg.dimensionless,
-                            'pl': 5.5 * ureg.dimensionless,
-                            'pi': 24.0 * ureg.dimensionless}
-        self.LDR_per_hyd = {'cl': 0.03 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'ci': 0.35 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pl': 0.1 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pi': 0.40 * 1 / (ureg.kg / (ureg.m ** 3))}
-        self.vel_param_a = {'cl': 3e7, 'ci': 700., 'pl': 841.997, 'pi': 11.72}
-        self.vel_param_b = {'cl': 2. * ureg.dimensionless,
-                            'ci': 1. * ureg.dimensionless,
-                            'pl': 0.8 * ureg.dimensionless,
-                            'pi': 0.41 * ureg.dimensionless}
-        super()._add_vel_units()
-        self.q_names_convective = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.q_names_stratiform = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.q_field = "q"
-        self.N_field = {'cl': 'ncl', 'ci': 'nci', 'pl': 'npl', 'pi': 'npi'}
-        self.p_field = "p_3d"
-        self.z_field = "z"
-        self.T_field = "t"
-        self.conv_frac_names = {'cl': 'cldmccl', 'ci': 'cldmcci',
-                                'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names = {'cl': 'cldsscl', 'ci': 'cldssci',
-                                 'pl': 'cldsspl', 'pi': 'cldsspi'}
-        self.conv_frac_names_for_rad = {'cl': 'cldmccl', 'ci': 'cldmcci',
-                                        'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names_for_rad = {'cl': 'cldsscl', 'ci': 'cldssci',
-                                         'pl': 'cldsspl', 'pi': 'cldsspi'}
-
-        self.mcphys_scheme = "MG2"  # required to prevent errors from being raised.
-        self.rad_scheme_family = "E3SM"  # required to prevent errors from being raised.
-        self.ds = my_ds
-        self.height_dim = "height"
-        self.time_dim = "time"
-        self._calc_air_density()  # calculate air density with input T and p fields
-        self.hyd_types = ["cl", "ci", "pl", "pi"]
-
-
-class TestConvection(Model):
-    """
-    This is a test Model structure used only for unit testing.
-    This model has a 100% convective column from 1 km to 11 km.
-    It is not recommended for end users.
-    """
-    def __init__(self):
-        q = np.linspace(0, 1, 1000) * ureg.gram / ureg.kilogram
-        N = 100 * np.ones_like(q) * (ureg.centimeter ** -3)
-        Npl = 0.001 * np.ones_like(1) * (ureg.centimeter ** -3)
-        heights = np.linspace(0, 11000., 1000) * ureg.meter
-        temp = 15.04 * ureg.kelvin - 0.00649 * (ureg.kelvin / ureg.meter) * heights + 273.15 * ureg.kelvin
-        temp_c = temp.to('degC')
-        temp_k = temp
-        p = 1012.9 * ureg.hPa * (temp / (288.08 * ureg.kelvin)) ** 5.256
-        re_cl = 10 * np.ones_like(q) * ureg.micrometer
-        re_pl = 100 * np.ones_like(q) * ureg.micrometer
-        es = 0.6112 * ureg.hPa * np.exp(17.67 * temp_c.magnitude / (temp_c.magnitude + 243.5))
-        qv = 0.622 * es * 1e3 / (p * 1e2 - es * 1e3) * q.units
-        convective_liquid = np.logical_and(heights > 1000. * ureg.meter,
-                                           temp >= 273.15 * ureg.kelvin)
-        convective_ice = np.logical_and(heights > 1000. * ureg.meter,
-                                        temp < 273.15 * ureg.kelvin)
-        Nci = np.where(convective_ice, Npl.magnitude, 0)
-        Npi = np.where(convective_ice, Npl.magnitude, 0)
-        Npl = np.where(convective_liquid, Npl.magnitude, 0)
-        cldmccl = np.where(convective_liquid, 1, 0.) * ureg.dimensionless
-        cldmcci = np.where(convective_ice, 1, 0.) * ureg.dimensionless
-        cldsscl = np.zeros_like(heights) * ureg.dimensionless
-        cldssci = np.zeros_like(heights) * ureg.dimensionless
-        times = xr.DataArray(np.array([0]), dims=('time'))
-        times.attrs["units"] = "seconds"
-        heights = xr.DataArray(heights.magnitude[np.newaxis, :], dims=('time', 'height'))
-        heights.attrs['units'] = "meter"
-        heights.attrs["long_name"] = "Height above MSL"
-
-        p_units = p.units
-        p = xr.DataArray(p.magnitude[np.newaxis, :], dims=('time', 'height'))
-        p.attrs["long_name"] = "Air pressure"
-        p.attrs["units"] = '%s' % p_units
-
-        qv_units = qv.units
-        qv = xr.DataArray(qv.magnitude[np.newaxis, :], dims=('time', 'height'))
-        qv.attrs["long_name"] = "Water vapor mixing ratio"
-        qv.attrs["units"] = '%s' % qv_units
-
-        t_units = temp_k.units
-        temp = xr.DataArray(temp_k.magnitude[np.newaxis, :], dims=('time', 'height'))
-        temp.attrs["long_name"] = "Air temperature"
-        temp.attrs["units"] = '%s' % t_units
-
-        q_units = q.units
-        q = xr.DataArray(q.magnitude[np.newaxis, :], dims=('time', 'height'))
-        q.attrs["long_name"] = "Liquid cloud water mixing ratio"
-        q.attrs["units"] = '%s' % q_units
-
-        N_units = N.units
-        N = xr.DataArray(N.magnitude[np.newaxis, :], dims=('time', 'height'))
-        N.attrs["long_name"] = "Cloud particle number concentration"
-        N.attrs["units"] = '%s' % N_units
-
-        re_cl = xr.DataArray(re_cl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        re_cl.attrs["units"] = "micrometer"
-        re_cl.attrs["long_name"] = "Effective radius of cloud liquid particles"
-
-        re_pl = xr.DataArray(re_pl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        re_pl.attrs["units"] = "micrometer"
-        re_pl.attrs["long_name"] = "Effective radius of cloud liquid particles"
-
-        cldmccl = xr.DataArray(cldmccl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldmccl.attrs["units"] = 'g kg-1'
-        cldmccl.attrs["long_name"] = "Convective cloud liquid mixing ratio"
-        cldmcci = xr.DataArray(cldmcci.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldmcci.attrs["units"] = 'g kg-1'
-        cldmcci.attrs["long_name"] = "Convective cloud ice mixing ratio"
-        cldsscl = xr.DataArray(cldsscl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldsscl.attrs["units"] = 'g kg-1'
-        cldsscl.attrs["long_name"] = "Stratiform cloud liquid mixing ratio"
-        cldssci = xr.DataArray(cldssci.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldssci.attrs["units"] = 'g kg-1'
-        cldssci.attrs["long_name"] = "Stratiform cloud ice mixing ratio"
-
-        Nci = xr.DataArray(Nci[np.newaxis, :], dims=('time', 'height'))
-        Nci.attrs["units"] = "cm-3"
-        Nci.attrs["long_name"] = "cloud ice particle number concentration"
-
-        Npl = xr.DataArray(Npl[np.newaxis, :], dims=('time', 'height'))
-        Npl.attrs["units"] = "cm-3"
-        Npl.attrs["long_name"] = "liquid precipitation particle number concentration"
-
-        Npi = xr.DataArray(Npi[np.newaxis, :], dims=('time', 'height'))
-        Npi.attrs["units"] = "cm-3"
-        Npi.attrs["long_name"] = "ice precipitation particle number concentration"
-        my_ds = xr.Dataset({'p_3d': p, 'q': qv, 't': temp, 'z': heights,
-                            'qcl': q, 'ncl': N, 'nci': Nci, 'npl': Npl, 'npi': Npi,
-                            'qpl': q, 'qci': q, 'qpi': q,
-                            'cldmccl': cldmccl, 'cldmcci': cldmcci,
-                            'cldsscl': cldsscl, 'cldssci': cldssci,
-                            'cldmcpl': cldmccl, 'cldmcpi': cldmcci,
-                            'cldsspl': cldsscl, 'cldsspi': cldssci,
-                            'time': times, 're_cl': re_cl, 're_pl': re_pl})
-        super().__init__()
-        self.Rho_hyd = {'cl': 1000. * ureg.kg / (ureg.m ** 3), 'ci': 500. * ureg.kg / (ureg.m ** 3),
-                        'pl': 1000. * ureg.kg / (ureg.m ** 3), 'pi': 250. * ureg.kg / (ureg.m ** 3)}
-        self.lidar_ratio = {'cl': 18. * ureg.dimensionless,
-                            'ci': 24. * ureg.dimensionless,
-                            'pl': 5.5 * ureg.dimensionless,
-                            'pi': 24.0 * ureg.dimensionless}
-        self.LDR_per_hyd = {'cl': 0.03 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'ci': 0.35 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pl': 0.1 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pi': 0.40 * 1 / (ureg.kg / (ureg.m ** 3))}
-        self.vel_param_a = {'cl': 3e7, 'ci': 700., 'pl': 841.997, 'pi': 11.72}
-        self.vel_param_b = {'cl': 2. * ureg.dimensionless,
-                            'ci': 1. * ureg.dimensionless,
-                            'pl': 0.8 * ureg.dimensionless,
-                            'pi': 0.41 * ureg.dimensionless}
-        super()._add_vel_units()
-        self.q_names_convective = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.q_names_stratiform = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.conv_re_fields = {'cl': 're_cl', 'ci': 're_cl', 'pl': 're_pl', 'pi': 're_pl'}
-        self.strat_re_fields = {'cl': 're_cl', 'ci': 're_cl', 'pl': 're_pl', 'pi': 're_pl'}
-        self.fluffy = {'ci': 0.5 * ureg.dimensionless, 'pi': 0.5 * ureg.dimensionless}
-        self.q_field = "q"
-        self.N_field = {'cl': 'ncl', 'ci': 'nci', 'pl': 'npl', 'pi': 'npi'}
-        self.p_field = "p_3d"
-        self.z_field = "z"
-        self.T_field = "t"
-        self.hyd_types = ["cl", "ci", "pl", "pi"]
-        self.conv_frac_names = {'cl': 'cldmccl', 'ci': 'cldmcci', 'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names = {'cl': 'cldsscl', 'ci': 'cldssci', 'pl': 'cldsspl', 'pi': 'cldsspi'}
-        self.conv_frac_names_for_rad = {'cl': 'cldmccl', 'ci': 'cldmcci', 'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names_for_rad = {'cl': 'cldsscl', 'ci': 'cldssci', 'pl': 'cldsspl', 'pi': 'cldsspi'}
-        self.mcphys_scheme = "MG2"  # required to prevent errors from being raised.
-        self.rad_scheme_family = "ModelE"  # required to prevent errors from being raised.
-        self.ds = my_ds
-        self._calc_air_density()  # calculate air density with input T and p fields
-        self.height_dim = "height"
-        self.time_dim = "time"
-
-
-class TestAllStratiform(Model):
-    """
-    This is a test Model structure used only for unit testing.
-    This model has a 100% stratiform column from 1 km to 11 km.
-    It is not recommended for end users.
-    """
-    def __init__(self):
-        q = np.linspace(0, 2, 1000) * ureg.gram / ureg.kilogram
-        N = 300 * np.ones_like(q) * (ureg.centimeter ** -3)
-        heights = np.linspace(0, 11000., 1000) * ureg.meter
-        temp = 15.04 * ureg.kelvin - 0.00649 * (ureg.kelvin / ureg.meter) * heights + 273.15 * ureg.kelvin
-        temp_c = temp.to('degC').magnitude
-        temp_k = temp.magnitude
-        p = 1012.9 * ureg.hPa * (temp / (288.08 * ureg.kelvin)) ** 5.256
-        es = 0.6112 * ureg.hPa * np.exp(17.67 * temp_c / (temp_c + 243.5))
-        qv = 0.622 * es * 1e3 / (p * 1e2 - es * 1e3) * q.units
-        re_cl = 10 * np.ones_like(q)
-        re_pl = 100 * np.ones_like(q)
-        stratiform_liquid = np.logical_and(heights > 1000. * ureg.meter,
-                                           temp >= 273.15 * ureg.kelvin)
-        stratiform_ice = np.logical_and(heights > 1000. * ureg.meter,
-                                        temp < 273.15 * ureg.kelvin)
-        cldsscl = np.where(stratiform_liquid, 1, 0.) * ureg.dimensionless
-        cldssci = np.where(stratiform_ice, 1, 0.) * ureg.dimensionless
-        cldmccl = np.zeros_like(heights) * ureg.dimensionless
-        cldmcci = np.zeros_like(heights) * ureg.dimensionless
-        qcl = np.where(stratiform_liquid, q, 0)
-        qci = np.where(stratiform_ice, q, 0)
-        times = xr.DataArray(np.array([0]), dims=('time'))
-        times.attrs["units"] = "seconds"
-        heights = xr.DataArray(heights.magnitude[np.newaxis, :], dims=('time', 'height'))
-        heights.attrs['units'] = "meter"
-        heights.attrs["long_name"] = "Height above MSL"
-
-        p_units = p.units
-        p = xr.DataArray(p.magnitude[np.newaxis, :], dims=('time', 'height'))
-        p.attrs["long_name"] = "Air pressure"
-        p.attrs["units"] = '%s' % p_units
-
-        qv_units = qv.units
-        qv = xr.DataArray(qv.magnitude[np.newaxis, :], dims=('time', 'height'))
-        qv.attrs["long_name"] = "Water vapor mixing ratio"
-        qv.attrs["units"] = '%s' % qv_units
-
-        t_units = "degK"
-        temp = xr.DataArray(temp_k[np.newaxis, :], dims=('time', 'height'))
-        temp.attrs["long_name"] = "Air temperature"
-        temp.attrs["units"] = '%s' % t_units
-
-        q_units = q.units
-        q = xr.DataArray(q.magnitude[np.newaxis, :], dims=('time', 'height'))
-        q.attrs["long_name"] = "Liquid cloud water mixing ratio"
-        q.attrs["units"] = '%s' % q_units
-
-        N_units = N.units
-        N = xr.DataArray(N.magnitude[np.newaxis, :], dims=('time', 'height'))
-        N.attrs["long_name"] = "Cloud particle number concentration"
-        N.attrs["units"] = '%s' % N_units
-        qcl = xr.DataArray(qcl[np.newaxis, :], dims=('time', 'height'))
-        qcl.attrs["units"] = "g kg-1"
-        qcl.attrs["long_name"] = "Cloud liquid water mixing ratio"
-        qci = xr.DataArray(qci[np.newaxis, :], dims=('time', 'height'))
-        qci.attrs["units"] = "g kg-1"
-        qci.attrs["long_name"] = "Cloud ice water mixing ratio"
-
-        re_cl = xr.DataArray(re_cl[np.newaxis, :], dims=('time', 'height'))
-        re_cl.attrs["units"] = "micrometer"
-        re_cl.attrs["long_name"] = "Effective radius of cloud liquid particles"
-
-        re_pl = xr.DataArray(re_pl[np.newaxis, :], dims=('time', 'height'))
-        re_pl.attrs["units"] = "micrometer"
-        re_pl.attrs["long_name"] = "Effective radius of cloud liquid particles"
-
-        nci = 0. * N
-        npi = 0. * N
-        npl = 1e-3 * N
-
-        nci.attrs["units"] = "cm-3"
-        nci.attrs["long_name"] = "cloud ice particle number concentration"
-        npl.attrs["units"] = "cm-3"
-        npl.attrs["long_name"] = "liquid precipitation particle number concentration"
-        npi.attrs["units"] = "cm-3"
-        npi.attrs["long_name"] = "ice precipitation particle number concentration"
-        cldmccl = xr.DataArray(cldmccl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldmccl.attrs["units"] = 'g kg-1'
-        cldmccl.attrs["long_name"] = "Convective cloud liquid mixing ratio"
-        cldmcci = xr.DataArray(cldmcci.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldmcci.attrs["units"] = 'g kg-1'
-        cldmcci.attrs["long_name"] = "Convective cloud ice mixing ratio"
-        cldsscl = xr.DataArray(cldsscl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldsscl.attrs["units"] = 'g kg-1'
-        cldsscl.attrs["long_name"] = "Stratiform cloud liquid mixing ratio"
-        cldssci = xr.DataArray(cldssci.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldssci.attrs["units"] = 'g kg-1'
-        cldssci.attrs["long_name"] = "Stratiform cloud ice mixing ratio"
-        my_ds = xr.Dataset({'p_3d': p, 'q': qv, 't': temp, 'z': heights,
-                            'qcl': qcl, 'ncl': N, 'nci': nci, 'npi': npi,
-                            'npl': npl, 'qpl': qcl, 'qci': qci, 'qpi': qci,
-                            'cldmccl': cldmccl, 'cldmcci': cldmcci,
-                            'cldsscl': cldsscl, 'cldssci': cldssci,
-                            'cldmcpl': cldmccl, 'cldmcpi': cldmcci,
-                            'cldsspl': cldsscl, 'cldsspi': cldssci,
-                            'time': times, 're_cl': re_cl, 're_pl': re_pl})
-        super().__init__()
-        self.Rho_hyd = {'cl': 1000. * ureg.kg / (ureg.m ** 3), 'ci': 500. * ureg.kg / (ureg.m ** 3),
-                        'pl': 1000. * ureg.kg / (ureg.m ** 3), 'pi': 250. * ureg.kg / (ureg.m ** 3)}
-        self.lidar_ratio = {'cl': 18. * ureg.dimensionless,
-                            'ci': 24. * ureg.dimensionless,
-                            'pl': 5.5 * ureg.dimensionless,
-                            'pi': 24.0 * ureg.dimensionless}
-        self.LDR_per_hyd = {'cl': 0.03 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'ci': 0.35 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pl': 0.1 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pi': 0.40 * 1 / (ureg.kg / (ureg.m ** 3))}
-        self.vel_param_a = {'cl': 3e7, 'ci': 700., 'pl': 841.997, 'pi': 11.72}
-        self.vel_param_b = {'cl': 2. * ureg.dimensionless,
-                            'ci': 1. * ureg.dimensionless,
-                            'pl': 0.8 * ureg.dimensionless,
-                            'pi': 0.41 * ureg.dimensionless}
-        super()._add_vel_units()
-        self.q_names_convective = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.q_names_stratiform = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.conv_re_fields = {'cl': 're_cl', 'ci': 're_cl', 'pl': 're_pl', 'pi': 're_pl'}
-        self.strat_re_fields = {'cl': 're_cl', 'ci': 're_cl', 'pl': 're_pl', 'pi': 're_pl'}
-        self.fluffy = {'ci': 0.5 * ureg.dimensionless, 'pi': 0.5 * ureg.dimensionless}
-        self.q_field = "q"
-        self.N_field = {'cl': 'ncl', 'ci': 'nci', 'pl': 'npl', 'pi': 'npi'}
-        self.p_field = "p_3d"
-        self.z_field = "z"
-        self.T_field = "t"
-        self.hyd_types = ["cl", "ci", "pl", "pi"]
-        self.conv_frac_names = {'cl': 'cldmccl', 'ci': 'cldmcci', 'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names = {'cl': 'cldsscl', 'ci': 'cldssci', 'pl': 'cldsspl', 'pi': 'cldsspi'}
-        self.conv_frac_names_for_rad = {'cl': 'cldmccl', 'ci': 'cldmcci', 'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names_for_rad = {'cl': 'cldsscl', 'ci': 'cldssci', 'pl': 'cldsspl', 'pi': 'cldsspi'}
-        self.mcphys_scheme = "MG2"  # required to prevent errors from being raised.
-        self.rad_scheme_family = "ModelE"  # required to prevent errors from being raised.
-        self.ds = my_ds
-        self._calc_air_density()  # calculate air density with input T and p fields
-        self.height_dim = "height"
-        self.time_dim = "time"
-
-
-class TestHalfAndHalf(Model):
-    """
-    This is a test Model structure used only for unit testing.
-    This model has a 50% stratiform, 50% convective column from 1 km to 11 km.
-    It is not recommended for end users.
-    """
-    def __init__(self):
-        q = np.linspace(0, 1, 1000) * ureg.gram / ureg.kilogram
-        N = 100 * np.ones_like(q) * (ureg.centimeter ** -3)
-        heights = np.linspace(0, 11000., 1000) * ureg.meter
-        temp = 15.04 * ureg.kelvin - 0.00649 * (ureg.kelvin / ureg.meter) * heights + 273.15 * ureg.kelvin
-        temp_c = temp.to('degC').magnitude
-        temp_k = temp.magnitude
-        p = 1012.9 * ureg.hPa * (temp / (288.08 * ureg.kelvin)) ** 5.256
-        es = 0.6112 * ureg.hPa * np.exp(17.67 * temp_c / (temp_c + 243.5))
-        qv = 0.622 * es * 1e3 / (p * 1e2 - es * 1e3) * q.units
-        stratiform_liquid = np.logical_and(heights > 1000. * ureg.meter,
-                                           temp >= 273.15 * ureg.kelvin)
-        stratiform_ice = np.logical_and(heights > 1000. * ureg.meter,
-                                        temp < 273.15 * ureg.kelvin)
-        cldsscl = 0.5 * np.where(stratiform_liquid, 1, 0.) * ureg.dimensionless
-        cldssci = 0.5 * np.where(stratiform_ice, 1, 0.) * ureg.dimensionless
-        cldmccl = 0.5 * np.where(stratiform_liquid, 1, 0.) * ureg.dimensionless
-        cldmcci = 0.5 * np.where(stratiform_ice, 1, 0.) * ureg.dimensionless
-        qcl = np.where(stratiform_liquid, q, 0)
-        qci = np.where(stratiform_ice, q, 0)
-        times = xr.DataArray(np.array([0]), dims=('time'))
-        times.attrs["units"] = "seconds"
-        heights = xr.DataArray(heights.magnitude[np.newaxis, :], dims=('time', 'height'))
-        heights.attrs['units'] = "meter"
-        heights.attrs["long_name"] = "Height above MSL"
-
-        p_units = p.units
-        p = xr.DataArray(p.magnitude[np.newaxis, :], dims=('time', 'height'))
-        p.attrs["long_name"] = "Air pressure"
-        p.attrs["units"] = '%s' % p_units
-
-        qv_units = qv.units
-        qv = xr.DataArray(qv.magnitude[np.newaxis, :], dims=('time', 'height'))
-        qv.attrs["long_name"] = "Water vapor mixing ratio"
-        qv.attrs["units"] = '%s' % qv_units
-
-        t_units = "degK"
-        temp = xr.DataArray(temp_k[np.newaxis, :], dims=('time', 'height'))
-        temp.attrs["long_name"] = "Air temperature"
-        temp.attrs["units"] = '%s' % t_units
-
-        q_units = q.units
-        q = xr.DataArray(q.magnitude[np.newaxis, :], dims=('time', 'height'))
-        q.attrs["long_name"] = "Liquid cloud water mixing ratio"
-        q.attrs["units"] = '%s' % q_units
-
-        N_units = N.units
-        N = xr.DataArray(N.magnitude[np.newaxis, :], dims=('time', 'height'))
-        N.attrs["long_name"] = "Cloud particle number concentration"
-        N.attrs["units"] = '%s' % N_units
-
-        qcl = xr.DataArray(qcl[np.newaxis, :], dims=('time', 'height'))
-        qcl.attrs["units"] = "g kg-1"
-        qcl.attrs["long_name"] = "Cloud liquid water mixing ratio"
-        qci = xr.DataArray(qci[np.newaxis, :], dims=('time', 'height'))
-        qci.attrs["units"] = "g kg-1"
-        qci.attrs["long_name"] = "Cloud ice water mixing ratio"
-
-        cldmccl = xr.DataArray(cldmccl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldmccl.attrs["units"] = 'g kg-1'
-        cldmccl.attrs["long_name"] = "Convective cloud liquid mixing ratio"
-        cldmcci = xr.DataArray(cldmcci.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldmcci.attrs["units"] = 'g kg-1'
-        cldmcci.attrs["long_name"] = "Convective cloud ice mixing ratio"
-        cldsscl = xr.DataArray(cldsscl.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldsscl.attrs["units"] = 'g kg-1'
-        cldsscl.attrs["long_name"] = "Stratiform cloud liquid mixing ratio"
-        cldssci = xr.DataArray(cldssci.magnitude[np.newaxis, :], dims=('time', 'height'))
-        cldssci.attrs["units"] = 'g kg-1'
-        cldssci.attrs["long_name"] = "Stratiform cloud ice mixing ratio"
-        my_ds = xr.Dataset({'p_3d': p, 'q': qv, 't': temp, 'z': heights,
-                            'qcl': q, 'ncl': N, 'qpl': q, 'qci': q, 'qpi': q,
-                            'cldmccl': cldmccl, 'cldmcci': cldmcci,
-                            'cldsscl': cldsscl, 'cldssci': cldssci,
-                            'cldmcpl': cldmccl, 'cldmcpi': cldmcci,
-                            'cldsspl': cldsscl, 'cldsspi': cldssci,
-                            'time': times})
-        super().__init__()
-        self.Rho_hyd = {'cl': 1000. * ureg.kg / (ureg.meter ** 3), 'ci': 500. * ureg.kg / (ureg.meter ** 3),
-                        'pl': 1000. * ureg.kg / (ureg.meter ** 3), 'pi': 250. * ureg.kg / (ureg.meter ** 3)}
-        self.fluffy = {'ci': 0.5 * ureg.dimensionless, 'pi': 0.5 * ureg.dimensionless}
-        self.lidar_ratio = {'cl': 18. * ureg.dimensionless,
-                            'ci': 24. * ureg.dimensionless,
-                            'pl': 5.5 * ureg.dimensionless,
-                            'pi': 24.0 * ureg.dimensionless}
-        self.LDR_per_hyd = {'cl': 0.03 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'ci': 0.35 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pl': 0.1 * 1 / (ureg.kg / (ureg.m ** 3)),
-                            'pi': 0.40 * 1 / (ureg.kg / (ureg.m ** 3))}
-        self.vel_param_a = {'cl': 3e7, 'ci': 700., 'pl': 841.997, 'pi': 11.72}
-        self.vel_param_b = {'cl': 2. * ureg.dimensionless,
-                            'ci': 1. * ureg.dimensionless,
-                            'pl': 0.8 * ureg.dimensionless,
-                            'pi': 0.41 * ureg.dimensionless}
-        super()._add_vel_units()
-        self.q_names_convective = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.q_names_stratiform = {'cl': 'qcl', 'ci': 'qci', 'pl': 'qpl', 'pi': 'qpi'}
-        self.conv_re_fields = {'cl': 're_cl', 'ci': 're_cl', 'pl': 're_pl', 'pi': 're_pl'}
-        self.strat_re_fields = {'cl': 're_cl', 'ci': 're_cl', 'pl': 're_pl', 'pi': 're_pl'}
-        self.q_field = "q"
-        self.N_field = {'cl': 'ncl', 'ci': 'nci', 'pl': 'npl', 'pi': 'npi'}
-        self.p_field = "p_3d"
-        self.z_field = "z"
-        self.T_field = "t"
-        self.conv_frac_names = {'cl': 'cldmccl', 'ci': 'cldmcci', 'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names = {'cl': 'cldsscl', 'ci': 'cldssci', 'pl': 'cldsspl', 'pi': 'cldsspi'}
-        self.conv_frac_names_for_rad = {'cl': 'cldmccl', 'ci': 'cldmcci', 'pl': 'cldmcpl', 'pi': 'cldmcpi'}
-        self.strat_frac_names_for_rad = {'cl': 'cldsscl', 'ci': 'cldssci', 'pl': 'cldsspl', 'pi': 'cldsspi'}
-        self.hyd_types = ["cl", "ci", "pl", "pi"]
-        self.mcphys_scheme = "MG2"  # required to prevent errors from being raised.
-        self.rad_scheme_family = "ModelE"  # required to prevent errors from being raised.
-        self.ds = my_ds
-        self._calc_air_density()  # calculate air density with input T and p fields
-        self.height_dim = "height"
-        self.time_dim = "time"
+# The test models moved to `emc2.core.testing_models`. They are re-exported here so that existing imports,
+# e.g., `emc2.core.model.TestAllStratiform`, keep working.
+from .testing_models import TestModel, TestConvection, TestAllStratiform, TestHalfAndHalf

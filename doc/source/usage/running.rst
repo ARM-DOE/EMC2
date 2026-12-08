@@ -90,12 +90,52 @@ liquid water mixing ratio, and cloud fraction in each subcolumn.
 |                          | | precipitation.                                            |                |
 +--------------------------+-------------------------------------------------------------+----------------+
 
+++++++++++++++++++++++++++++++++++++++++++++++++
+Vertical velocity in the stratiform subcolumns
+++++++++++++++++++++++++++++++++++++++++++++++++
+
+If the model provides the CLUBB turbulence fields (e.g., E3SM output that includes the second and third moments of w
+and the liquid water flux; see the ``clubb_kws`` attribute of :py:mod:`emc2.core.model.E3SMv1`),
+:py:func:`emc2.simulator.main.make_simulated_data` also samples the vertical velocity, w, in each stratiform subcolumn.
+The w of each voxel is drawn from the double-Gaussian PDF that is diagnosed from the CLUBB moments
+(Larson et al., 2002; see :py:mod:`emc2.simulator.clubb_utils`), subject to two constraints: the mean of w over the
+subcolumns equals the large-scale w of the grid box, and the liquid water flux, :math:`\langle w'q_l' \rangle` (the
+covariance between w and the cloud liquid water mixing ratio), equals a target. The cloud liquid water mixing ratio
+in the subcolumns is never modified. The sampling is controlled by the ``sample_w`` (``"auto"``, ``True`` or
+``False``) and ``w_kws`` inputs of ``make_simulated_data``, and can also be called directly with
+:py:func:`emc2.simulator.subcolumn.set_sub_col_w`. For a given ``seed`` (default: 0), the results are identical
+regardless of the ``parallel`` setting.
+
++-----------------------------+-------------------------------------------------------------+----------------+
+| Variable name               | Variable description                                        | Units          |
++-----------------------------+-------------------------------------------------------------+----------------+
+| strat_w_subcolumns          | | The vertical velocity in stratiform subcolumns            |                |
+|                             | | (positive upward).                                        | m/s            |
++-----------------------------+-------------------------------------------------------------+----------------+
+| strat_w_flag                | | Constraint flag of each voxel (-1: w was not sampled).    |                |
+|                             | | Otherwise, a bitmask: 1 - the mean constraint is not met, |                |
+|                             | | 2 - the liquid water flux constraint is not met, 4 -      |                |
+|                             | | flux target is infeasible, 8 - invalid CLUBB fields (the  |                |
+|                             | | large-scale w is used).                                   | bitmask        |
++-----------------------------+-------------------------------------------------------------+----------------+
+| strat_w_mean_rel_error      | | Signed relative error of the mean of w.                   |                |
++-----------------------------+-------------------------------------------------------------+----------------+
+| strat_w_ql_w_flux_rel_error | | Signed relative error of the liquid water flux.           |                |
++-----------------------------+-------------------------------------------------------------+----------------+
+| strat_w_ks                  | | Scaled Kolmogorov-Smirnov statistic of the sampled w      |                |
+|                             | | against the target PDF (about 0.83 for random samples).   |                |
++-----------------------------+-------------------------------------------------------------+----------------+
+
 +++++++++++++++++++++++++
 Simulated radar variables
 +++++++++++++++++++++++++
 
 In addition, if you are simulating a radar, EMC^2 will output the following parameters for each
-model generated subcolumn.
+model generated subcolumn. In the stratiform microphysics approach (``use_rad_logic=False``), in which the Doppler
+velocity is calculated, the vertical velocity of the air (the w in each subcolumn if it was sampled, otherwise the
+large-scale w of the model, if available) is added to the Doppler velocity of the hydrometeors (see
+:py:func:`emc2.simulator.radar_moments.add_w_to_Vd` and the ``add_w`` input of
+:py:func:`emc2.simulator.radar_moments.calc_radar_moments`). The spectral width is not affected.
 
 +---------------------------+-------------------------------------------------------------+----------------+
 | Variable name             | Variable description                                        | Units          |

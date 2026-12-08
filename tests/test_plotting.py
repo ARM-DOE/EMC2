@@ -70,15 +70,8 @@ def test_plot_classification():
 
 
 @pytest.mark.mpl_image_compare(tolerance=30)
-def test_plot_SR_subcol_timeseries():
-    KAZR = emc2.core.instruments.KAZR('nsa')
-    HSRL = emc2.core.instruments.HSRL()
-    my_e3sm = emc2.core.model.E3SMv1(emc2.test_files.TEST_E3SM_FILE, all_appended_in_lat=True, appended_str=True)
-    N_sub = 20
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, HSRL, N_sub, do_classify=False, 
-                                                      convert_zeros_to_nan=True, skip_subcol_gen=False)
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, KAZR, N_sub,do_classify=False, convert_zeros_to_nan=True,
-                                                      unstack_dims=True, finalize_fields=True,use_rad_logic=True)
+def test_plot_SR_subcol_timeseries(simulated_e3sm):
+    my_e3sm = simulated_e3sm
     atb_total_4D, atb_mol_4D, z_full_km_3D, z_half_km_3D, Ze_att_total_4D =\
     emc2.statistics_LLNL.statistical_aggregation.get_radar_lidar_signals(
         my_e3sm)
@@ -108,15 +101,8 @@ def test_plot_SR_subcol_timeseries():
 
 
 @pytest.mark.mpl_image_compare(tolerance=30)
-def test_plot_get_CFAD_SR():
-    KAZR = emc2.core.instruments.KAZR('nsa')
-    HSRL = emc2.core.instruments.HSRL()
-    my_e3sm = emc2.core.model.E3SMv1(emc2.test_files.TEST_E3SM_FILE, all_appended_in_lat=True, appended_str=True)
-    N_sub = 20
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, HSRL, N_sub, do_classify=False, 
-                                                      convert_zeros_to_nan=True, skip_subcol_gen=False)
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, KAZR, N_sub,do_classify=False, convert_zeros_to_nan=True,
-                                                      unstack_dims=True, finalize_fields=True,use_rad_logic=True)
+def test_plot_get_CFAD_SR(simulated_e3sm):
+    my_e3sm = simulated_e3sm
     atb_total_4D, atb_mol_4D, z_full_km_3D, z_half_km_3D, Ze_att_total_4D =\
     emc2.statistics_LLNL.statistical_aggregation.get_radar_lidar_signals(
         my_e3sm)
@@ -168,15 +154,8 @@ def test_plot_get_CFAD_SR():
 
 
 @pytest.mark.mpl_image_compare(tolerance=30)
-def test_plot_regridded_CF_timeseries():
-    KAZR = emc2.core.instruments.KAZR('nsa')
-    HSRL = emc2.core.instruments.HSRL()
-    my_e3sm = emc2.core.model.E3SMv1(emc2.test_files.TEST_E3SM_FILE, all_appended_in_lat=True, appended_str=True)
-    N_sub = 20
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, HSRL, N_sub, do_classify=False, 
-                                                      convert_zeros_to_nan=True, skip_subcol_gen=False)
-    my_e3sm = emc2.simulator.main.make_simulated_data(my_e3sm, KAZR, N_sub,do_classify=False, convert_zeros_to_nan=True,
-                                                      unstack_dims=True, finalize_fields=True,use_rad_logic=True)
+def test_plot_regridded_CF_timeseries(simulated_e3sm):
+    my_e3sm = simulated_e3sm
     atb_total_4D, atb_mol_4D, z_full_km_3D, z_half_km_3D, Ze_att_total_4D =\
     emc2.statistics_LLNL.statistical_aggregation.get_radar_lidar_signals(
         my_e3sm)
@@ -228,17 +207,8 @@ def test_plot_regridded_CF_timeseries():
 
 
 @pytest.mark.mpl_image_compare(tolerance=30)
-def test_plot_subcolumn_timeseries():
-    KAZR = emc2.core.instruments.KAZR('nsa')
-    HSRL = emc2.core.instruments.HSRL()
-    my_e3sm = emc2.core.model.E3SMv1(emc2.test_files.TEST_E3SM_FILE, all_appended_in_lat=True, appended_str=True)
-    N_sub = 20
-    my_e3sm = emc2.simulator.main.make_simulated_data(
-        my_e3sm, HSRL, N_sub, do_classify=False, 
-        convert_zeros_to_nan=True, skip_subcol_gen=False)
-    my_e3sm = emc2.simulator.main.make_simulated_data(
-        my_e3sm, KAZR, N_sub,do_classify=False, convert_zeros_to_nan=True,
-        unstack_dims=True, finalize_fields=True,use_rad_logic=True)
+def test_plot_subcolumn_timeseries(simulated_e3sm):
+    my_e3sm = simulated_e3sm
     cmap = "Spectral_r"
     field_to_plot = ["sub_col_beta_p_tot", "sub_col_Ze_att_tot"]
     vmin_max = [(1e-8, 1e-3),  (-50., 10.)]
@@ -266,18 +236,9 @@ def test_plot_subcolumn_timeseries():
 
 
 @pytest.mark.mpl_image_compare(tolerance=30)
-def test_plotting_every_subcolumn_timeseries_radarlidarsignal():
-    KAZR = emc2.core.instruments.KAZR('nsa')
-    HSRL = emc2.core.instruments.HSRL()
-    my_e3sm = emc2.core.model.E3SMv1(emc2.test_files.TEST_E3SM_FILE, all_appended_in_lat=True, appended_str=True)
-    N_sub = 20
+def test_plotting_every_subcolumn_timeseries_radarlidarsignal(simulated_e3sm):
+    my_e3sm = simulated_e3sm
     col_index = 2
-    my_e3sm = emc2.simulator.main.make_simulated_data(
-        my_e3sm, HSRL, N_sub, do_classify=False, 
-        convert_zeros_to_nan=True, skip_subcol_gen=False)
-    my_e3sm = emc2.simulator.main.make_simulated_data(
-        my_e3sm, KAZR, N_sub,do_classify=False, convert_zeros_to_nan=True,
-        unstack_dims=True, finalize_fields=True, use_rad_logic=True)
     emc2.statistics_LLNL.statistical_plots.plot_every_subcolumn_timeseries_radarlidarsignal(
         my_e3sm, col_index, '', '', 'addpl_radiation')
     assert plt.gcf()

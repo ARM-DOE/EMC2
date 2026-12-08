@@ -482,6 +482,82 @@ def calc_radar_bulk(instrument, model, is_conv, p_values, z_values, atm_ext, OD_
     return model
 
 
+def add_w_to_Vd(model, w_source="auto", hyd_types=None):
+    """
+    Adds the vertical air motion, w, to the mean Doppler velocity of the stratiform hydrometeors, i.e., the
+    calculated reflectivity-weighted fall velocity (`sub_col_Vd_<hyd>_strat` and `sub_col_Vd_tot_strat`) is
+    shifted by the vertical velocity of the air (positive upward).
+
+    The Doppler velocity fields are calculated only in the microphysics approach (`calc_radar_micro`).
+    Each hydrometeor class and total Vd fields are shifted where present in the subcolumn.
+
+    Parameters
+    ----------
+    model: :py:func: `emc2.core.Model`
+        The model, with the stratiform Doppler velocity fields.
+    w_source: str
+        The w that is added:
+        - "subcolumns" - w in each subcolumn, `strat_w_subcolumns` (see `emc2.simulator.subcolumn.set_sub_col_w`;
+          also valid if it was set with `w_mode="large_scale"`).
+        - "large_scale" - the large-scale (grid-averaged) w of the model, `model.w_field`, in all the subcolumns.
+        - "auto" - "subcolumns" if `strat_w_subcolumns` exists, otherwise "large_scale" if the model has a
+          large-scale w field. If neither exists, the model is returned as is.
+    hyd_types: list or None
+        list of hydrometeor names to shift. Using default Model subclass types if None.
+
+    Returns
+    -------
+    model: :py:func: `emc2.core.Model`
+        The Model object with the shifted Doppler velocity fields. The attributes of the fields hold the name of the
+        w field that was added (`w added`), and adding w again (without recalculating the fields) is not allowed.
+    """
+    if w_source not in ("auto", "subcolumns", "large_scale"):
+        raise ValueError(f"w_source must be 'auto', 'subcolumns', or 'large_scale'; got {w_source!r}")
+    hyd_types = model.set_hyd_types(hyd_types)
+    large_scale_w_name = getattr(model, "w_field", "")
+    has_sub_col_w = "strat_w_subcolumns" in model.ds.variables.keys()
+    has_large_scale_w = bool(large_scale_w_name) and large_scale_w_name in model.ds.variables.keys()
+    if w_source == "auto":
+        if has_sub_col_w:
+            w_source = "subcolumns"
+        elif has_large_scale_w:
+            w_source = "large_scale"
+        else:
+            print("No vertical velocity field is available; w is not added to the Doppler velocity")
+            return model
+    if w_source == "subcolumns":
+        if not has_sub_col_w:
+            raise KeyError("strat_w_subcolumns must be generated first (see `set_sub_col_w`)!")
+        w_name = "strat_w_subcolumns"
+    else:
+        if not has_large_scale_w:
+            raise ValueError("The large-scale w field is not available; set the model 'w_field' attribute to a field "
+                             "in the dataset")
+        w_name = large_scale_w_name
+
+    Vd_names = ["sub_col_Vd_%s_strat" % hyd_type for hyd_type in hyd_types] + ["sub_col_Vd_tot_strat"]
+    for name in Vd_names:
+        if name not in model.ds.variables.keys():
+            raise KeyError(f"{name} must be calculated first!")
+        if "w added" in model.ds[name].attrs:
+            raise ValueError(f"w was already added to {name} ({model.ds[name].attrs['w added']})")
+
+    print(f"Adding the vertical velocity ({w_name}) to the Doppler velocity")
+    w = model.ds[w_name]
+    for hyd_type in hyd_types:
+        name = "sub_col_Vd_%s_strat" % hyd_type
+        Vd = model.ds[name]
+        present = model.ds["strat_frac_subcolumns_%s" % hyd_type].transpose(*Vd.dims) > 0
+        attrs = dict(Vd.attrs)
+        model.ds[name] = (Vd + w).transpose(*Vd.dims).where(present, Vd)
+        model.ds[name].attrs = {**attrs, "w added": w_name}
+    Vd = model.ds["sub_col_Vd_tot_strat"]
+    attrs = dict(Vd.attrs)
+    model.ds["sub_col_Vd_tot_strat"] = (Vd + w).transpose(*Vd.dims)
+    model.ds["sub_col_Vd_tot_strat"].attrs = {**attrs, "w added": w_name}
+    return model
+
+
 def calc_radar_micro(instrument, model, z_values, atm_ext, OD_from_sfc=True,
                      hyd_types=None, mie_for_ice=True, parallel=True, chunk=None,
                      calc_spectral_width=True, single_pass_spectral_width=True,
@@ -956,7 +1032,7 @@ def calc_radar_micro(instrument, model, z_values, atm_ext, OD_from_sfc=True,
 def calc_radar_moments(instrument, model, is_conv,
                        OD_from_sfc=True, hyd_types=None, parallel=True, chunk=None, mie_for_ice=False,
                        use_rad_logic=True, use_empiric_calc=False, calc_spectral_width=True,
-                       single_pass_spectral_width=True, **kwargs):
+                       single_pass_spectral_width=True, add_w=True, **kwargs):
     """
     Calculates the reflectivity, doppler velocity, and spectral width
     in a given column for the given radar.
@@ -998,6 +1074,10 @@ def calc_radar_moments(instrument, model, is_conv,
         If True (default), computes spectral width from variance formula during pass 1 using cached v2_numer
         integrals when calc_spectral_width=True, eliminating the second parallel pass. If False, uses original
         two-pass approach with separate spectral width dispatch. Default is True.
+    add_w: bool or str
+        If True, adding the vertical air motion to the mean Doppler velocity (see `add_w_to_Vd`; the value
+        is its `w_source` input, where True is the same as "auto"). Relevant only for the microphysics
+        approach.
     mie_for_ice: bool
         If True, using bulk LUTs generated using solid ice spheres (Mie) calculations (e.g., consistent
         with the ice treatment in MG1 through MG2).
@@ -1097,6 +1177,8 @@ def calc_radar_moments(instrument, model, is_conv,
                          hyd_types=hyd_types, mie_for_ice=mie_for_ice,
                          parallel=parallel, chunk=chunk, calc_spectral_width=calc_spectral_width,
                          single_pass_spectral_width=single_pass_spectral_width, **kwargs)
+        if add_w:
+            model = add_w_to_Vd(model, w_source="auto" if add_w is True else add_w, hyd_types=hyd_types)
 
     for hyd_type in hyd_types:
         model.ds["sub_col_Ze_%s_%s" % (hyd_type, cloud_str)] = 10 * np.log10(
